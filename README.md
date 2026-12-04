@@ -54,7 +54,7 @@
       Turn on Sound and the logo glows with whatever your Mac is playing: brighter as it gets louder, dark between beats, peaking at your brightness. macOS asks once to let LogoLight hear it (macOS 14.2 or later); nothing is recorded.
       <br><br>
       <b>Lit with Lid Closed</b><br>
-      Close the lid and the logo stays lit, with its effects, while the keyboard stays dark: on power, where LogoLight keeps your Mac awake behind the closed lid, or with an external display. On battery with no display, the Mac sleeps as usual.
+      Close the lid and the logo stays lit, with its effects, while the keyboard stays dark: on power, where LogoLight keeps your Mac awake behind the closed lid, or with an external display. On battery with no display, the Mac sleeps as usual. Lid Light Schedule… lights it only at the times you choose each day, in up to two ranges, such as the morning and the evening.
       <br><br>
       <b>Control Center</b><br>
       A LogoLight switch for Control Center or the menu bar (macOS 26 or later).

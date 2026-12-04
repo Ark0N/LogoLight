@@ -16,6 +16,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private let panelItem = NSMenuItem()
     private let passwordlessItem = NSMenuItem()
     private let lidClosedItem = NSMenuItem()
+    private let lidScheduleItem = NSMenuItem()
+    /// Lit with Lid Closed as the user checked it. With a schedule, the controller is only told to
+    /// light the logo behind a closed lid inside the schedule's ranges (`applyLidSchedule()`).
+    private var prefersLitWithLidClosed = UserDefaults.standard.bool(forKey: StatusItemController.lightsWithLidClosedDefaultsKey)
+    private var lidSchedule = LidLightSchedule.load(from: .standard)
     private var lidObserver: LidObserver?
     private let sleepBlocker = LidSleepBlocker()
     private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "LogoLight", category: "lid")
@@ -92,7 +97,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         loanWatcher.check()
         controller.start(brightness: brightness, effect: effect ?? .none,
                          followsBattery: defaults.bool(forKey: Self.followsBatteryDefaultsKey),
-                         lightsWithLidClosed: defaults.bool(forKey: Self.lightsWithLidClosedDefaultsKey),
+                         lightsWithLidClosed: litWithLidClosedNow,
                          breathesWhileCharging: defaults.bool(forKey: Self.breathesWhileChargingDefaultsKey))
         // Without direct control, the first password also turns on Disable Password, unless the user
         // has turned it off before.
@@ -179,6 +184,11 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         lidClosedItem.action = #selector(toggleLightsWithLidClosed)
         lidClosedItem.toolTip = "Keep the logo lit when you close the lid, on power or with an external display. On power, your Mac stays awake with the lid closed. The keyboard stays dark."
 
+        lidScheduleItem.title = "Lid Light Schedule…"
+        lidScheduleItem.target = self
+        lidScheduleItem.action = #selector(editLidSchedule)
+        lidScheduleItem.toolTip = "Choose up to two times of day, such as morning and evening, when the logo stays lit with the lid closed."
+
         launchAtLoginItem.title = "Launch at Login"
         launchAtLoginItem.target = self
         launchAtLoginItem.action = #selector(toggleLaunchAtLogin)
@@ -189,7 +199,7 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         menu.items = [
             panelItem,
             .separator(),
-            passwordlessItem, lidClosedItem, launchAtLoginItem,
+            passwordlessItem, lidClosedItem, lidScheduleItem, launchAtLoginItem,
             .separator(),
             quitItem,
         ]
@@ -318,7 +328,12 @@ final class StatusItemController: NSObject, NSMenuDelegate {
         passwordlessItem.isEnabled = status.isSupported && !isBusy
         // Only with direct control: the logo is told about the lid through corebrightnessd.
         lidClosedItem.isHidden = !status.isSupported || !controller.canLightWithLidClosed
-        lidClosedItem.state = controller.lightsWithLidClosed ? .on : .off
+        applyLidSchedule()
+        lidClosedItem.state = prefersLitWithLidClosed ? .on : .off
+        lidScheduleItem.isHidden = lidClosedItem.isHidden
+        lidScheduleItem.isEnabled = prefersLitWithLidClosed
+        lidScheduleItem.state = lidSchedule.isEnabled ? .on : .off
+        if #available(macOS 14.4, *) { lidScheduleItem.subtitle = lidScheduleSummary }
         updateSleepBlocker()
         launchAtLoginItem.state = isLaunchAtLoginEnabled ? .on : .off
         updateControl(state)
@@ -587,7 +602,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// on, and the Mac sleeps. Called on every menu update, which also turns lid sleep off again if
     /// something has turned it on meanwhile.
     private func updateSleepBlocker() {
-        sleepBlocker.set(controller.lightsWithLidClosed && controller.canLightWithLidClosed
+        // With a schedule, the Mac is kept awake outside its ranges too, so it can light the logo
+        // again when the next one starts.
+        sleepBlocker.set(prefersLitWithLidClosed && controller.canLightWithLidClosed
             && status.setting == .on && Battery.powerState()?.isPluggedIn == true)
     }
 
@@ -626,10 +643,42 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     @objc private func toggleLightsWithLidClosed() {
-        let lights = !controller.lightsWithLidClosed
-        controller.setLightsWithLidClosed(lights)
-        UserDefaults.standard.set(lights, forKey: Self.lightsWithLidClosedDefaultsKey)
+        prefersLitWithLidClosed.toggle()
+        UserDefaults.standard.set(prefersLitWithLidClosed, forKey: Self.lightsWithLidClosedDefaultsKey)
         updateMenu()
+    }
+
+    /// Whether the logo is to be lit behind a closed lid right now: the option is checked and, with a
+    /// schedule, the time is inside one of its ranges.
+    private var litWithLidClosedNow: Bool {
+        prefersLitWithLidClosed && lidSchedule.isActive(at: Date())
+    }
+
+    /// Tells the controller when a range of the schedule starts or ends. Called on every menu update,
+    /// which `refresh()` makes every 10 s (every second while the menu is open), and after a wake.
+    private func applyLidSchedule() {
+        let lights = litWithLidClosedNow
+        guard lights != controller.lightsWithLidClosed else { return }
+        Self.log.info("lid schedule: logo \(lights ? "lit" : "dark", privacy: .public) with the lid closed")
+        controller.setLightsWithLidClosed(lights)
+    }
+
+    /// The schedule's ranges, under the menu item: "06:00–09:00, 18:00–00:00".
+    private var lidScheduleSummary: String? {
+        guard lidSchedule.isEnabled else { return "Off: all day" }
+        let ranges = lidSchedule.ranges.filter { $0.isEnabled && $0.start < $0.end }
+        guard !ranges.isEmpty else { return "No time chosen" }
+        return ranges.map { "\(LidLightSchedule.format(minute: $0.start))–\(LidLightSchedule.format(minute: $0.end))" }
+            .joined(separator: ", ")
+    }
+
+    @objc private func editLidSchedule() {
+        whenMenuClosed { [weak self] in
+            guard let self, let schedule = LidScheduleDialog.run(lidSchedule) else { return }
+            lidSchedule = schedule
+            schedule.save(to: .standard)
+            updateMenu()
+        }
     }
 
     @objc private func toggleLaunchAtLogin() {
