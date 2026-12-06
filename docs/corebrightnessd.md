@@ -366,8 +366,9 @@ how LogoLight's Lit with Lid Closed works.
   dark isn't a change of target, and one heading for lit gets a new fade at the hold's endless
   duration. So before Lit with Lid Closed, a logo below full brightness stayed lit on a closed lid.
   To darken it, LogoLight tells it the lid is open, hands it back to normal (the automatic
-  duration, then Unblank), and tells it the lid is closed again. A display sleep (DidSleep also
-  only sets the target to 0) may leave a held level lit in the same way; that hasn't been checked.
+  duration, then Unblank), and tells it the lid is closed again. A display sleep leaves a held
+  level lit in the same way (checked 2026-12-06), and LogoLight darkens it with a change of state
+  too: "Switched off, and a sleeping display".
 - A rise from a factor of exactly 0 waits for the display-ready gate (`CBLEPWMDisplayReadyGate`:
   a lit display frame, or a 0.5 s provider timeout, or 1 s). With the lid closed, the override's
   first rise started 0.65 s after it was written (between 0.5 and 0.8 s in the probe). Later
@@ -417,7 +418,124 @@ how LogoLight's Lit with Lid Closed works.
 - **A client's `DisplayPowerStateEvent = 4` (DidSleep) darkens the logo until a DidWake.** The
   probe wrote it at its end, and the logo stayed dark with the lid open (`Factor` 0, with
   `DisplayLogicalState` 2, `CBClamshellState` 0 and `ClamshellUpdate = 0` written again) until
-  `DisplayPowerStateEvent = 2` was written, which lit it within 3 s. LogoLight never writes this key.
+  `DisplayPowerStateEvent = 2` was written, which lit it within 3 s. LogoLight writes the 2 for a
+  signal's blinking ("Switched off, and a sleeping display" below) and never the 4.
+- **Flashes behind the closed lid** (`tools/livecheck --signal`, 2026-12-06, external display
+  attached): with the display awake, a rise after `ClamshellUpdate = 0` was held back little, and
+  groups of three flashes (0.04 s fades, 0.10 s lit) measured 0.12–0.15 s each, timed from when the
+  logo started to rise; two-flash groups (0.08 s lit) 0.10–0.11 s. With the external display asleep
+  at the start of the run, the first rise came late and at a jump, and that flash lasted 0.19–0.21 s;
+  the rest were as above. The app has its menu bar icon show a frame for each rise (`onRiseFromDark`),
+  which livecheck can't, so its check leaves the first flash out.
+
+## Switched off, and a sleeping display
+
+Measured on 2026-12-06 on the MacBook (Mac17,13, macOS 27.2.1), the lid closed and the logo told
+it's open, with probes and with `tools/livecheck --signal --display-sleep`. LogoLight blinks for an
+AI agent's signal with the logo switched off, and with every display asleep
+([agent-signals.md](agent-signals.md)), and these are the facts it rests on.
+
+- **`LEBacklightMode = 0` turns the LED off and changes nothing else.** `bklb-backlight@0` reads
+  `enabled = No`. `LEPWMState.Factor` stays where it was (1 when lit, 0 after a fade to dark) and
+  goes on following every fade, unseen: a Blank fades it to 0, and an Unblank brings it back to 1.
+- **Switched on again, the logo lights at once at wherever its fade has got to**, whatever
+  `DisplayLogicalState` says. Held at `Factor` 1 by a Blank at the hold duration, then
+  `LEBacklightMode = 2`: lit at once (461‰ duty at the first reading, 208‰ 0.3 s later), though its
+  logical state was Blank. With `Factor` 0 it stayed dark. So LogoLight fades the logo to dark
+  first (`LightEmitter.blankSoon()`, 0.04 s), waits until `Factor` reads 0, and switches on then;
+  at the end of the blink the logo goes dark in two frames before the setting is off again.
+- **Every display asleep, the logo's module can be told the display woke.** With the lid closed
+  and the external display put to sleep (`pmset displaysleepnow`), the logo was dark at `Factor` 0.
+  A client's `DisplayPowerStateEvent = 2` had it light the logo as its logical state said, the
+  display staying asleep, and from then Blank and Unblank faded as usual: the first flash came
+  at its full length (0.11–0.15 s) with no frame shown. Told so, `LEBacklightMode` 0 → 2 with a
+  Blank and `Factor` 0 kept the LED off. A client's `DisplayPowerStateEvent = 4` put the module
+  back to sleep, and `2` woke it again (lit on Unblank): LogoLight never writes the 4.
+- **Right at the module's wake the LED gave one short high reading**, above 0.3 duty for 6 ms,
+  before the first flash, in one of three runs of livecheck. Whether the logo gives a frame of light
+  then wasn't seen. A flash to full read 0.17–0.65 from one blink to the next; why it varies wasn't
+  looked into. livecheck measures the LED by its duty while the logo is off or a display sleeps, and
+  ignores flashes under 20 ms.
+- The keyboard, told `ClamshellUpdate = 1`, stayed at 0.000 duty through all of it.
+- **The keyboard backlight lights with the flashes unless it's told otherwise.** Measured on
+  2026-12-06 through the installed app, with the lid open, the built-in display asleep
+  (`pmset displaysleepnow`) and the logo switched off: `done` gave three-flash groups, and
+  `kbd-backlight@0` was enabled for 299 of 359 samples at a mean duty of 0.095 against its usual
+  0.128, rising as soon as the first Unblank was written and dark only in the rest between groups.
+  The global `DisplayLogicalState` reaches the keyboards, and so does the module wake
+  (`DisplayPowerStateEvent = 2`). `LightEmitter.setLit` now follows every write with a Blank to the
+  keyboards alone while a blink has every display asleep (`keepsKeyboardLit` off): the same test
+  then read the keyboard at 0.000, never enabled. With the lid closed the keyboards are told it's
+  closed, and stay dark regardless.
+- **A fade starts only for a state that changes, and never over one toward the same end.** Read
+  on 2026-12-06 from the framework's code and measured. At every change of the display's logical
+  state, its power, the lid or the nits, the module works out a target, lit or dark: dark while its
+  power state is 3 or 4, the lid is told closed, the display's brightness is zero (next point) or
+  it's shutting down; else lit on Unblank. It starts a new fade from wherever the factor is, unless
+  a fade toward the same target is under way, or the factor is already at the target, or it would
+  ramp up with no nits. A level held by a fade is the first case: its fade heads for dark and never
+  gets there, so nothing new starts for it, at a sleep or after the module is told awake. That is
+  why a logo held at a brightness stayed lit while the built-in display slept with the lid open
+  (seen in livecheck, "display asleep: dark LED=0.054"), as it always had. What LogoLight does:
+  1.2 s after a display sleep, after the daemon's own fade, if no display is awake, no signal has
+  the logo and `Factor` is above 0.001, `LightEmitter.darkenAfterSleep()` writes Blank (the module
+  is asleep: that only sets the state), tells it awake (`wakeForDisplay()`), a hold toward lit (a
+  change, which starts a fade too slow to see) and Blank (a change again). Measured: "nits
+  unfrozen (ramping up to 1.00); applying pendingNits=191.33", "factor ramp 0.27 -> 1.00 over
+  1000000000.000s", then "factor ramp 0.27 -> 0.00 over 0.040s", and 45 ms later "Setting PWM to:
+  OFF", 1.34 s after the sleep. A logo not held goes dark by the daemon's own fade, and nothing is
+  written for it.
+- **"Display brightness zero" stops every fade until a real wake.** Also from the code: the auto-
+  brightness module (`CBLEPWMAutoBrightnessModule`) tells the logo's module whether the nits it
+  worked out are 0, which is one of the dark targets above. In the daemon's log, "display
+  brightness zero" at a sleep and "display brightness restored" about 0.2 s into the wake. With
+  LogoLight's flat mapping in effect (livecheck), the nits stay above 0 at a sleep and the first
+  line never comes. Without it, in probes that hadn't written the mapping with the display at its
+  dimmest in a dark room (2.6 nits), it came at every sleep, and after a client's
+  `DisplayPowerStateEvent = 2` no write started a fade: three orders of them, each in its own
+  display sleep, left the LED at 0.005 duty. So the blinking of a sleeping display rests on the
+  flat mapping being in effect when the display falls asleep (`keepBrightnessUntied()`).
+- **A rise from exactly dark waits at the gate while the display shows no frame: asleep with the lid
+  open, or showing only the lock screen.** In the same test a group's flashes started 0.83 s apart
+  (0.35 s planned, each flash timed from its rise), so each rise waited about 0.48 s: the
+  display-ready gate's. Read from the code (`CBLEPWMDisplayReadyGate`): once a frame-info provider
+  has ever been attached, it holds a rise from exactly `Factor` 0 in stages of 500 ms, 1000 ms at
+  most, until the display shows a frame ("ready gate armed: holding the factor ON ramp for up to
+  1000 ms total", "waiting up to 500 ms for the first lit swap", then "opened (swap timeout)"), and
+  a flash's dark step ends at exactly 0. Measured the same day with the screen locked and the
+  display awake (`tools/livecheck`, which has no `onRiseFromDark`): each rise from dark waited
+  0.04–0.17 s, and one group's flashes came 0.59 s apart. Not held, a rise waited 0.01–0.02 s. With
+  the lid closed and the external display asleep, livecheck counted 9 flashes in 4.5 s, the usual
+  pace. A rise from anywhere above dark isn't held, which is LogoLight's way around it
+  ([agent-signals.md](agent-signals.md), "The blinking"): from the first rise that was held (it
+  waited more than 0.03 s), the gaps between a blink's flashes end just above dark, at 0.06 of full
+  at most, until three group starts in a row rise at once (`LightEmitter.parkJustAboveDark(sleep:)`:
+  a fall over 0.12 s, read every 5 ms and held at its first frame under that, 0.05 or 0.02 of full;
+  a 0.1 s fall had only one such frame, with 5 ms to write the hold in, and a hold missed with the
+  installed app, leaving 0.49–0.60 s between flashes). The LED read 1.2–1.8% duty there, against a
+  flash's 17.5%. After that the flashes of a group came 0.28–0.40 s apart with the display asleep
+  and over the lock screen (60 checks, 0 failed; 10 of 10 parks caught in the installed app's daemon
+  log); the rest before a group is fully dark, so its first flash still waits at the gate. A flash
+  that can't be stopped in time ends dark, and its next rise waits as before. The LED was read
+  by its duty and its `enabled` flag together; by duty alone a dark logo can look lit, as the
+  register keeps its value while the LED is disabled.
+- **A sleeping external display is an unplugged one to macOS.** On this MacBook the monitor
+  ("Mi Monitor", 4096x2304 at 120 Hz) hangs on a USB-C DP to HDMI converter. `pmset
+  displaysleepnow` had the HDMI HPD drop within a second (`Received HDMI_HPD interrupt with
+  hpdState=0`, then `IOMFB: VideoInterfaceIOAV::unplug`), powerd set `DesktopMode` to 0 and
+  evaluated clamshell sleep. At the wake the link was trained again (4 lanes at 8.1 Gbps, "after 1
+  tries", 76–86 ms) and the mode set twice (2560x1440 at 59 Hz, then at 119 Hz). The user saw the
+  monitor show snow after some of these wakes; nothing failed on the Mac's side of the link in
+  its log. What this does to a closed-lid Mac is in "Lid sleep".
+
+**Reading the daemon's code.** `corebrightnessd` is a stub: its modules are in
+`/System/Library/PrivateFrameworks/CoreBrightness.framework`, which exists only in the dyld
+cache. `xcrun dyld_info -disassemble` on that path prints every method under its name
+(`-[CBLEPWMControlModule _evaluateAndApplyFactor]:`). Calls go through stubs that load the
+selector's own address (`adrp x1, …; add x1, x1, …`), so each `bl` to `0x1c00…` is a selector to
+look up at runtime, in a process that has `dlopen`ed the framework; log formats are C strings in
+the same cache, readable by the address an `adrp`/`add` pair makes; and the instance variables'
+offsets come from `class_copyIvarList` there.
 
 ## Lid sleep
 

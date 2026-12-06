@@ -66,6 +66,27 @@ func controlLinkTests(_ t: TestHarness) {
         t.expectEqual(answers.states.map { $0?.isOn }, [true, false, false, true])
     }
 
+    t.test("a signal reaches the app with its data, and is answered like any request") {
+        let app = "test.logolight.signal.\(getpid())"
+        var shown: [Data] = []
+        guard let server = ControlLinkServer(appBundleID: app, handler: { _ in
+            ControlLink.State(isOn: true, isAvailable: true)
+        }) else { return t.expect(false, "couldn't register the port") }
+        defer { server.invalidate() }
+        server.onSignal = { shown.append($0) }
+
+        let answers = Answers()
+        let message = AgentSignal.Message(.waiting, from: .init(agent: "pi", session: "0192ab"))
+        Thread.detachNewThread {
+            answers.append(ControlLink.send(.signal, data: message.data, toApp: app))
+            answers.append(ControlLink.send(.state, toApp: app))
+        }
+        serve { answers.all.count == 2 }
+        t.expectEqual(shown, [message.data])
+        t.expectEqual(AgentSignal.Message(data: shown[0]), message)
+        t.expectEqual(answers.states.map { $0?.isOn }, [true, true])
+    }
+
     t.test("requests sent at once from several threads are each answered, and handled once") {
         // CF gives every caller in a process the same remote port; one that invalidated it while another
         // was waiting would lose that one's answer (and the extension would then send it again).

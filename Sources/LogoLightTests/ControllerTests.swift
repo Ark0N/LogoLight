@@ -143,6 +143,8 @@ final class FakeSudo: PasswordlessSudo, @unchecked Sendable {
 /// new fade first moves a frame after it's started and stops where its last frame put it.
 @MainActor
 final class FakeDaemon: LightEmitterService {
+    /// `LEBacklightMode`: 0 has the LED off. The fade level goes on following every fade, seen or
+    /// not, and switched on again the logo lights at once at wherever it has got to.
     var mode = 2
     var fadeDuration = 0.0
     /// The fade level (`LEPWMState.Factor`), and the `DisplayLogicalState` it's heading for.
@@ -187,8 +189,19 @@ final class FakeDaemon: LightEmitterService {
     var isKeyboardLit: Bool { keyboardState == 2 && !keyboardToldLidClosed }
     private var lastStateSent = 2
     private var isMoving = false
+    /// Whether the logo's module is asleep (`DisplayPowerStateEvent` 4), as while every display
+    /// sleeps: dark whatever its logical state says, until it's told the display woke (2). The real
+    /// daemon sends 3, the unpowered state 0 and 4 itself at a display sleep; tests call `displaySlept()`.
+    private(set) var moduleAsleep = false
+    /// How many times the keyboard was told whether the display is on.
+    private(set) var keyboardWrites = 0
+    /// How long the keyboard backlight was lit while the fake's time ran (1 ms steps with a trace):
+    /// the display is on for it, and the lid isn't closed.
+    private(set) var keyboardLitTime = 0.0
     /// The time-driven fade in progress: where it started, how long it takes, how long it has run.
     private var fade: (from: Double, length: Double, elapsed: Double)?
+    /// Where the fade under way is heading, or `nil` when none is (one that reached its end is over).
+    private var fadeEnd: Double?
     /// `LEPWMState.AppliedNits`: the display's brightness mapped to logo nits, kept between limits
     /// that come from the ambient light, or `nil` for a macOS that doesn't say. Turning the display
     /// down lowers it.
@@ -242,7 +255,10 @@ final class FakeDaemon: LightEmitterService {
     /// Every key read, in order.
     var keysRead: [String] = []
 
-    var lit: Bool { level >= 0.999 }
+    /// What the logo gives: nothing while it's switched off, else the fade level. (A module asleep
+    /// lights nothing new, but a level held by a fade stays lit: see `displaySlept()`.)
+    var light: Double { mode == 0 ? 0 : level }
+    var lit: Bool { light >= 0.999 }
     var isHolding: Bool { fadeDuration >= 1e6 }
     /// Where the logo is heading: lit on Unblank, unless it has been told the lid is closed.
     private var end: Double { state == 2 && !logoToldLidClosed ? 1 : 0 }
@@ -264,7 +280,8 @@ final class FakeDaemon: LightEmitterService {
         lastStateSent = state
         isMoving = false
         fade = nil
-        peak = level
+        fadeEnd = nil
+        peak = light
     }
 
     /// The lid really opening or closing (with an external display, so the Mac stays awake):
@@ -277,9 +294,19 @@ final class FakeDaemon: LightEmitterService {
     }
 
     private func tellLogo(lidClosed closed: Bool) {
-        let heading = end
         logoToldLidClosed = closed
-        if end != heading { startFade() }
+        evaluate()
+    }
+
+    /// As corebrightnessd does at every change of the display's logical state or power, of the lid
+    /// and of the nits: nothing while the module is asleep; nothing if a fade toward the same end is
+    /// under way, which is what keeps a held level (its fade heads for dark and never gets there);
+    /// else a new fade from wherever the logo is. (The daemon also ignores a change that finds the
+    /// logo exactly at the new end, e.g. one written in the first frame of a fade that has just left
+    /// it; that race isn't modelled.)
+    private func evaluate() {
+        guard !moduleAsleep, fadeEnd != end else { return }
+        startFade()
     }
 
     /// A new fade starts from rest, wherever the last one had got to.
@@ -287,6 +314,7 @@ final class FakeDaemon: LightEmitterService {
         isMoving = !isHolding
         let delay = level <= 0 && end == 1 ? riseDelay : 0
         fade = (from: level, length: fadeDuration > 0 ? fadeDuration : Self.automaticFadeDuration, elapsed: -delay)
+        fadeEnd = end
         lastFrame = 0
         nextFrame = frameIntervals?() ?? 0
         if stepPerRead >= 1 { advance(by: 1) }
@@ -301,7 +329,8 @@ final class FakeDaemon: LightEmitterService {
 
     private func run(for seconds: Double) {
         time += seconds
-        defer { trace?.append((time, level)) }
+        defer { trace?.append((time, light)) }
+        if isKeyboardLit { keyboardLitTime += seconds }
         guard timeDriven, var fade else { return }
         fade.elapsed += seconds
         // Held back (`riseDelay`): it starts once that's over.
@@ -314,9 +343,9 @@ final class FakeDaemon: LightEmitterService {
             frames = lastFrame
         }
         let s = fade.elapsed >= fade.length ? 1 : frames / fade.length
-        level = fade.from + (end - fade.from) * Self.progress(s)
-        peak = max(peak, level)
-        self.fade = s >= 1 ? nil : fade
+        level = fade.from + ((fadeEnd ?? end) - fade.from) * Self.progress(s)
+        peak = max(peak, light)
+        if s >= 1 { self.fade = nil; fadeEnd = nil } else { self.fade = fade }
     }
 
     func value(forKey key: String) -> Any? {
@@ -339,6 +368,7 @@ final class FakeDaemon: LightEmitterService {
     func setValue(_ value: NSNumber, forKey key: String) -> Bool {
         switch key {
         case "LEBacklightMode": log.append("mode=\(value.intValue)")
+        case "DisplayPowerStateEvent": log.append("power=\(value.intValue)")
         case "LEPWMFactorFadeDuration": log.append("fade=\(value.doubleValue)")
         case "DisplayLogicalState": log.append(value.intValue == 1 ? "blank" : value.intValue == 2 ? "unblank" : "state=\(value)")
         default: log.append("\(key)=\(value)")
@@ -348,14 +378,19 @@ final class FakeDaemon: LightEmitterService {
         guard appliesChanges else { return true }
         switch key {
         case "LEBacklightMode": mode = value.intValue
+        case "DisplayPowerStateEvent":
+            switch value.intValue {
+            case 2: displayWoke()
+            case 3, 4: displaySlept()
+            default: break
+            }
         case "LEPWMFactorFadeDuration": fadeDuration = value.doubleValue
         case "DisplayLogicalState":
             lastStateSent = value.intValue
             keyboardState = value.intValue
             guard value.intValue != state else { break }
-            let heading = end
             state = value.intValue
-            if end != heading { startFade() }
+            evaluate()
         case "ClamshellUpdate":
             keyboardToldLidClosed = value.boolValue
             displaysToldLidClosed = value.boolValue
@@ -365,7 +400,34 @@ final class FakeDaemon: LightEmitterService {
         return true
     }
 
+    /// A display going to sleep for real, as corebrightnessd handles it: the logo's module is put to
+    /// sleep with its target set to dark. A logo not held goes dark; a level held by a fade gets no
+    /// new fade and stays lit (measured with the built-in display asleep and the lid open). What
+    /// counts is the fade under way, not the duration last written: a fade keeps its own duration.
+    func displaySlept() {
+        moduleAsleep = true
+        state = 0
+        if (fade?.length ?? 0) >= 1e6, level > 0 {
+            isMoving = false // the hold stays, asleep: nothing new starts until a state changes
+        } else {
+            level = 0
+            isMoving = false
+            fade = nil
+            fadeEnd = nil
+        }
+    }
+
+    /// The logo's module told the display woke (`DisplayPowerStateEvent` 2): it follows writes again,
+    /// whether the display itself woke or not. Nothing moves by itself: a level held by a fade stays
+    /// where it is until a state is written that changes it (measured: the module told awake, with
+    /// the state it already had, left the logo lit).
+    func displayWoke() {
+        moduleAsleep = false
+        evaluate()
+    }
+
     func setKeyboardValue(_ value: NSNumber, forKey key: String) {
+        keyboardWrites += 1
         switch key {
         case "DisplayLogicalState":
             keyboardState = value.intValue
@@ -395,10 +457,10 @@ final class FakeDaemon: LightEmitterService {
     }
 
     private func advance(by step: Double) {
-        guard isMoving, step > 0 else { return }
+        guard isMoving, step > 0, !moduleAsleep else { return }
         level = end > level ? min(end, level + step) : max(end, level - step)
-        peak = max(peak, level)
-        if level == end { isMoving = false; fade = nil }
+        peak = max(peak, light)
+        if level == end { isMoving = false; fade = nil; fadeEnd = nil }
     }
 }
 
@@ -477,6 +539,12 @@ final class MemoryMappingStore: MappingStore {
     var mapping: [[Double]]?
 }
 
+/// Likewise for what a signal's blinking did to the logo's switch.
+@MainActor
+final class MemorySignalLightStore: SignalLightStore {
+    var isSwitchedOnForSignal = false
+}
+
 /// Holds the controller's waits that aren't animation (for charging to start after a plug-in) until
 /// `fire()`, so they neither return at once nor move the fake clock, as `FakeClock`'s sleeps do.
 @MainActor
@@ -511,6 +579,7 @@ struct Fixture {
     let sound = FakeSound()
     let timer = FakeTimer()
     let mappings = MemoryMappingStore()
+    let signalLight = MemorySignalLightStore()
     let controller: LogoController
 
     /// `direct: true` gives the controller a (fake) corebrightnessd to control the logo through.
@@ -553,6 +622,7 @@ struct Fixture {
             wait: { [timer] in try await timer.sleep($0) },
             soundSource: sound,
             mappingStore: mappings,
+            signalLightStore: signalLight,
             rewriteDisplayBrightness: { [daemon] in daemon.rewriteDisplayBrightness() }
         )
     }

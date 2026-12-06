@@ -20,7 +20,10 @@ make install   # copy to /Applications, (re)launch
   yielding, so a wait for something that never happens would spin forever), and output is
   line-buffered, so a log is complete up to where a run stopped. Warnings in the tests only show in
   a build that recompiles them (`touch Sources/LogoLightTests/*.swift` first).
-  Only the Control Center control (`Controls/`) needs Xcode 26+ (this MacBook has Xcode 27.2):
+  Only the Control Center control (`Controls/`) needs Xcode 26+ (this MacBook had Xcode 27.2 up to
+  2026-11-20; on 2026-12-06 it had none left, only the Command Line Tools with Swift 6.4.2, so
+  `make app` there leaves the control out: see "Blinking for AI agents" below for how the installed
+  build kept it):
   `build-app.sh` builds it with `swiftc` and Xcode's `appintentsmetadataprocessor`, the way Xcode
   builds a widget extension, and leaves it out when that tool or the macOS 26 SDK is missing.
 - Swift 6 language mode with strict concurrency. Everything UI- and hardware-facing is
@@ -436,7 +439,9 @@ nothing runs while the Mac sleeps, and corebrightnessd darkens the logo with the
 (WillSleep/DidSleep give a target of 0, and `bklb-backlight@0` reads `enabled = No`). A display
 asleep with the Mac awake might be lit by telling the logo's module `DisplayPowerStateEvent` =
 DidWake, as `ClamshellUpdate` is overridden for the lid, but on a laptop the Mac usually sleeps soon
-after its display does, and the display-ready gate would hold back every rise from dark; not tried.
+after its display does, and the display-ready gate would hold back every rise from dark. Not tried
+for the charging light; done for a signal's blinking ("Blinking with the logo off, or every display
+asleep" below).
 The row makes the panel 487 points tall (450 before); the pictures were drawn again for 1.3.0.
 Built and tested on the Mac mini (256 tests; the panel drawn offscreen, no truncated labels). On the
 MacBook, the user saw it breathe slowly with a real charger (a debug build of the branch, before the
@@ -639,13 +644,306 @@ the flat mapping in effect 3 s after launch and the display's own in effect 3 s 
 display's brightness unchanged. **Shipped in 1.4.0** (2026-11-20); its notes say the logo no longer
 dims with the display, and to lower the slider if it's now too bright.
 
+**Blinking for ZCode** (2026-12-06; the one-byte signal and the single session it describes were
+replaced the same day by the next paragraph. Asked for as "zcode（你）结束会话或者需要等待用户选择的时候，
+macbook 的灯，闪烁。当macbook 合上盖子也可以"): `AgentSignal` (LogoLightCore) is what an AI agent is
+doing. `working`: it has started on a request; nothing blinks, and the Mac is kept awake behind a
+closed lid on power, so the logo can blink later. `waiting`: it's waiting for you (a question, a
+choice, a permission); two flashes 0.13 s long, 0.3 s apart, then 1.1 s dark, at full brightness,
+until the agent is `working` again or 5 min have passed. `done`: it has finished; three flashes
+0.14 s long, 0.35 s apart, then 1 s dark, for 20 s. `LogoController.signal(_:)` shows them through
+`LogoAnimator.signal`, a stand-in like a Morse message (`play(…, repeats: true)`, each flash timed
+from its rise), and the chosen effect or brightness comes back after. A signal reaches the app over
+`ControlLink`'s port (`.signal`, one byte of data; `ControlLinkServer.onSignal`), sent by the app's
+own executable: `LogoLight --signal working|waiting|done` (`AgentSignal.exitStatus(for:)`, the first
+thing `main.swift` looks for, as the lid guard is). It prints nothing and exits 0 when the app isn't
+running, so a hook doesn't fail for that; a wrong name prints a usage line and exits 64. ZCode's hooks
+were in `~/.zcode/cli/config.json` (created 2026-12-06 with `hooks.enabled: true`, and taken out again
+the same day once the plugin was in: the next paragraph):
+`UserPromptSubmit`, `PostToolUse` and `PostToolUseFailure` send `working`, `Stop` sends `done`,
+`PermissionRequest` and `PreToolUse` for `AskUserQuestion|ExitPlanMode` send `waiting`. ZCode has no
+hook for a session being closed and no `Notification` hook, so "done" is the end of each response.
+With the lid closed, a signal has the logo told the lid is open, as Lit with Lid Closed does
+(`updateLidOverride()` goes by `agentSignal` too), and darkens it again after, if that option is off.
+While `keepsAwakeForAgents` (an hour from `working`, a minute past the end of a blink) the app holds
+the lid's keep-awake (`updateSleepBlocker()`); its assertions also hold off idle sleep meanwhile, with
+the lid open too. Nothing showed with the logo off, lent to Codeman, being switched, or the display
+asleep: a signal that couldn't show was forgotten (the first two are dealt with since: "Blinking
+with the logo off, or every display asleep" below). Choosing an effect or playing Morse ends a blink; a
+sleep, a loan, the switch and quitting end it without resuming anything. Tests in
+`AgentSignalTests.swift` (327 on the MacBook). **Checked on the MacBook with the lid really closed**
+(clamshell, external display): `tools/livecheck --signal` gave 37 checks, 0 failed (the second run,
+display awake): three and two flashes a group, 0.12–0.15 s and 0.10–0.11 s (planned 0.14 and 0.12),
+peaks 1.000, back at the brightness (0.265), Pulse back; with the option off, dark, then lit and
+blinking behind the closed lid, then dark, the keyboard at 0.000 throughout. The first run had one
+line OFF: with the external display asleep at the start, the first flash after the override lasted
+0.19–0.21 s (the display-ready gate; livecheck has no `onRiseFromDark`), so the check now leaves the
+first flash out and prints it. The installed app, asked by hand: `done` blinked for 20 s and came
+back to the brightness (the LED's duty 166‰, flashes, 166‰), `waiting` blinked and `working` ended
+it; the helper takes 10 ms and starts no second app. **A hook was seen firing** (2026-12-06 02:51, in a
+throwaway session the user agreed to, since the session that wrote the config had started without it:
+ZCode's log said `configSourceUser: false`, and it never picked the file up. A new session loads it,
+`configSourceUser: true`): `UserPromptSubmit` reached the app as `working` and `Stop` as `done` 2.1 s
+later, and the logo blinked behind the closed lid and was back at its duty. Still untried from ZCode:
+the `waiting` hooks (`AskUserQuestion`, `ExitPlanMode`, `PermissionRequest`), whether a subagent's end
+fires `Stop` (it would blink "done" mid-turn; a matcher on the response preview would tell them apart),
+whether `PermissionRequest` fires for every prompt, and whether stderr from a hook is shown. Also not
+checked: the blink with the lid closed and no display (the fakes only), the keep-awake with the option
+off (the user has it on), and the live view showing a blink. The menu says nothing about it (as for
+Codeman). The site's tiles, `llms.txt` and the pictures wait for the release. **The MacBook has no
+Xcode any more**, so `build-app.sh` leaves the Control Center control out: the build installed on
+2026-12-06 (ad-hoc, "1.4.0", build 1, as the folder isn't a git checkout) kept it by copying
+`LogoLightControls.appex` from the installed release in before the signing step. Its Developer ID
+signature is untouched, `codesign --verify --deep --strict` passes and `pluginkit` lists it at the new
+path; whether it still works in Control Center wasn't seen. The release it replaced is
+`build/LogoLight-1.4.0-release.zip` (`ditto -c -k --keepParent`; `ditto -x -k` puts it back; a zip, not
+a bundle, so LaunchServices doesn't list a second LogoLight). A next `make app` without Xcode drops the
+control again: copy it from `/Applications/LogoLight.app/Contents/PlugIns/` the same way.
+
+**One interface for every agent, and plugins** (2026-12-06, asked for as "抽象出来一个统一的函数？
+接口？zcode 单独的一个组件分离出来成插件；因为我后面想把 pi-agent 也增加这个插件，相同的效果"):
+the interface is the app's command line, `LogoLight --signal working|waiting|done|gone [--agent name]
+[--session id]` (`AgentSignal.exitStatus(for:)`). A message is JSON over the Mach port
+(`AgentSignal.Message`: `signal`, `agent`, `session`; `ControlLink.swift` still passes only data).
+`LogoController.signal(_:from:)` keeps `agentSessions`, one entry per agent's session with its own
+timer: `working` holds the Mac awake an hour, `waiting` and `done` blink for their limit and are owed
+`agentGrace` after, and `gone` removes the entry at once, unless it said `done` (it's left to blink:
+`pi -p` says `done` and exits right after). What shows is the most urgent asked for between the
+sessions: one waiting for you before one that's done, and a session that's back to `working` ends
+only its own blinking (`refreshAgentSignal()`). A signal that can't show marks its sessions' entries
+as no longer blinking (forgotten, as before), and so do a sleep, a loan, the switch, an effect or
+Morse chosen (`endBlinking()`, `dismissAgentSignals()`). A name that's empty counts as none: `--agent`
+is `agent` then and `--session` `""`, and all such signals are one session. `plugins/` has the
+interface's README and the plugins. `zcode/` is a local marketplace (`logolight-local`) with the
+plugin `logolight/`: `.zcode-plugin/plugin.json`, and `hooks/hooks.json` with six hooks, each
+`/bin/sh ${CLAUDE_PLUGIN_ROOT}/logolight-agent SIGNAL --agent zcode --session ${CLAUDE_SESSION_ID}`
+(`type: process`, `timeoutMs` 2000). The launcher finds the app in `$LOGOLIGHT_APP` (set, it's the
+only place looked), `/Applications` and `~/Applications`, and is quiet and exits 0 without it.
+`pi/` is a pi package (`package.json` with `pi.extensions`, `extensions/logolight.ts`): `agent_start`
+and `turn_start` send `working` (each turn keeps the Mac awake from then), `ui_prompt_start`
+`waiting`, `ui_prompt_end` `working`, or `gone` when pi is idle, `agent_settled` `done`,
+`session_shutdown` `gone`, and `session_start` `working` if a run is under way. pi has no built-in
+permission prompt: every prompt is an extension's `ctx.ui` call, which those events wrap. The
+extension finds the app itself, as the launcher does: an extension can't learn its own directory
+(`import.meta.url` is a data: URL under jiti 2.7 and `__dirname` only a jiti internal). It sends one
+signal at a time, each once the one before returned. **A race, found on the MacBook and fixed:** with
+`turn_end` for `working`, it and `agent_settled`'s `done` were two processes started 2 ms apart, and
+once `done` reached the app first: the `working` behind it ended the blink. Now `turn_start`, and the
+queue. `PluginTests.swift` (6) checks the manifests, the hooks, that the three plugin versions equal
+`scripts/build-app.sh`'s default, and the launcher against a stand-in app; 343 tests in all.
+**Checked on the MacBook with the lid closed**, on the installed build (ad-hoc, 1.4.0, build 1, the
+control carried over again as below): `tools/livecheck --signal` 37 checks, 0 failed; the helper and
+the launcher (`done --agent test --session 1`, log: `done from test, session 1`); two sessions, one
+`waiting` and one `working`: the blink went on, and `gone` for the first ended it (LED back at 180‰);
+`done` then `gone` at once: still blinking; pi in print mode (`working`, `done`, `gone`: three-flash
+groups for 20 s after pi had exited); pi over RPC with a gate extension, against timestamps: a
+permission prompt (two-flash groups until answered, then the brightness), `done` (three flashes until
+an idle question 1 s later), the question (two flashes, then `gone` and the brightness), `gone` at
+the exit. **Installed by the user at 04:04 on 2026-12-06**, both. ZCode has `logolight@logolight-local` 1.4.0
+in `~/.zcode/cli/plugins/installed_plugins.json` (scope user), installed at
+`~/.zcode/cli/plugins/cache/logolight-local/logolight/1.4.0`: byte-identical to the repository, the
+launcher still executable there. The market is in `known_marketplaces.json` as a directory source,
+and `~/.zcode/cli/config.json` has it under `plugins.enabledPlugins`; that file's `hooks` block, which
+held nothing else, was removed at 04:15. pi has `../../Downloads/LogoLight-main/plugins/pi` in
+`~/.pi/agent/settings.json` (`pi list` shows the path), so it loads from the repository and follows
+edits there. **Seen:** a session resumed after the install (sess_3463a885…) resolved 6 hooks and 12
+enabled plugins (before: 0 and 11); the installed hook, called by hand as ZCode calls it
+(`/bin/sh <install path>/logolight-agent done --agent zcode --session sess_…`), reached the app; and
+the user's own pi run at 04:07 (`working`, `working`, `done`) came from the installed package. **Read
+in ZCode's own code** (`zcode.cjs` in the app, 0.18.3): a `process` hook runs with its `command` and
+each of its `args` through one template expansion (`CLAUDE_SESSION_ID`, and `CLAUDE_PLUGIN_ROOT` for
+a plugin's hook), and the hook schema is strict: `type`, `command`, `args`, `timeoutMs`, `async`,
+`shell`, `timeout`, `statusMessage`. **A diagnostic, and its fix:** the manifest named
+`hooks/hooks.json`, which ZCode loads by itself from that place, and then warns that the manifest's
+copy is ignored (`plugin_hook_invalid`, "Duplicate plugin hooks file ignored"). That was the one
+diagnostic of the session above. The key is gone from the manifest, as in the official plugins; the
+installed copy keeps it, harmlessly, until the plugin is updated, and the version wasn't bumped for
+it (it follows the app's). **Seen firing in a real session** (04:18, in a throwaway session the user agreed to, sess_d4545b42…: the
+session doing this work had started at 02:07, before any hooks existed, `configSourceUser: false`, so
+it has none). ZCode resolved 6 hooks. `UserPromptSubmit` reached the app 10 ms into its
+`user_prompt_hooks` phase as `working`, with the session's id, and `Stop` as `done` 3.1 s later. A
+second prompt asking for `AskUserQuestion` gave `working`, then `waiting` twice 19 ms apart
+(PreToolUse and PermissionRequest), and the LED blinked two-flash groups behind the closed lid until
+the session was interrupted. Each signal came once: the config's hooks are gone. **Interrupting a
+session that waits fires no `Stop`**, so its blinking went on, for its 5 minutes at most; `gone` for
+that session by hand ended it at once. A session resumed before 04:15 (sess_3463a885…) keeps the
+config's hooks in memory until it restarts, and sends everything twice, to no visible effect.
+
+**Blinking with the logo off, or every display asleep** (2026-12-06, asked for as "我睡觉的时候（关灯黑夜），笔记本 Logo 关着不清扰，只在 ZCode 提问或结束时闪，改成这样——代价是闪的那几十秒会临时把 Logo 打开，闪完再关回去"): the interface and the plugins are unchanged. A signal doesn't say whether the logo is on, and a plugin needn't know: `LogoController.signal(_:from:)` sees to it. **Measured first, with throwaway probes and the app quit:** with `LEBacklightMode = 0` the LED is off (`enabled = No`) and nothing else changes: `LEPWMState.Factor` stays where it was and goes on following every fade, unseen. **Switched on again, the logo lights at once at wherever its fade has got to**, whatever `DisplayLogicalState` says: held at `Factor` 1 by a Blank at the hold duration, `LEBacklightMode = 2` lit it (first reading 461‰ duty), so "hold it dark, then switch on" didn't work; with `Factor` 0 it stayed dark (docs/corebrightnessd.md, "Switched off, and a sleeping display"). **The fake taught the wrong rule first:** it dropped its level to 0 when switched off, which broke five older tests, and their expectations turned out to be the right ones. `FakeDaemon` now keeps `level` as the daemon does and has `light` (0 while switched off or its module is asleep) for traces and peaks, and `moduleAsleep` (`displaySlept()`, `displayWoke()`). **So the logo goes dark first:** `LightEmitter.blankSoon()` (0.04 s, Blank), wait until `fadeLevel` reads 0 (polls every 10 ms, 30 at most), `setSetting(.on)`, then the blink. `showAgentSignal` records what it takes in `SignalLight` (`isOff`, `switchedOn`, `wokeForIt`, `overrodeLid`) and the wait is a task (`signalLightTask`, `readyAgentSignal()`): a signal that comes meanwhile changes what blinks once the logo is dark, and one that ends the blink cancels it. `putBackSignalLight()`, from `endAgentSignal` and `forgetAgentSignal` (so from the switch, a sleep, a loan and quitting too), blanks, switches off, and gives the keyboard and the fade duration back. `status()` reports `.off` while the logo is on for a signal (the menu and the Control Center control say off; `liveGlow` goes by `signalLight` instead). `DefaultsSignalLightStore` (UserDefaults `LogoSwitchedOnForSignal`) is set before the switch and cleared after it's off, and `start()` switches the logo off if a run died in between; if the daemon won't switch it off again, `set(.off)` runs as the user's switch, with its fallback. **Every display asleep** (`reader.isDisplayAwake() == false && reader.isExternalDisplayAwake() == false`): the logo's module is told the display woke (`LightEmitter.wakeForDisplay()`, `DisplayPowerStateEvent = 2`; never 4), which has it light the logo as its logical state says, the display staying asleep. The keyboard is left alone meanwhile (`keepsKeyboardLit = false`: a Blank usually tells it the display is on). **The animator refused to play:** its loop stops when `isDisplayAwake()` is false (a display can go away without a notification), so its closure is now `LogoController.canDriveLogo`, `canLight` or `emitter.isWokenForDisplay`, which is true only while a blink has the module woken (`endDisplayWake()`). `updateSleepBlocker()` keeps the Mac awake for agents with the logo off too. `stopMorse()` leaves a signal's blinking alone (with the logo on for it, `isLitAndAwake` is false, which would have paused it). Tests: 353. `AgentSignalTests.swift` has the off logo, the closed lid with it, a signal ending or changing during the dark wait, the daemon refusing to switch on and off, and every display asleep with the logo on, with the lid closed, and with the logo off; `Fixture.signalLight` is a `MemorySignalLightStore`. **Checked on the MacBook with the lid closed** (external display awake at the start), `tools/livecheck --signal --display-sleep` (new: with the logo off, measured by the LED, `logoDuty()`; `asleepCheck()` puts the display to sleep with `pmset displaysleepnow`, holds idle sleep off with `caffeinate -i`, and wakes it with `caffeinate -u`): **77 checks, 0 failed**, on the third run. Logo off: `done` 3 3 3 (flashes 0.13–0.14 s), `waiting` 2 2 2, the LED off until the first flash and after the last, the setting off after each. Every display asleep, logo on: 3 3 3 and 2 2 2, dark after. Both: 3 3 3, and after the wake the logo is still off. The keyboard was 0.000 throughout. The first run's 13 failures were the check's own (half of the LED's peak duty as the threshold, where the duty varies 0.17–0.65 from one blink to the next; the rise to the first flash counted as a glow); the second run's one (10 flashes, 4 3 3) came from a single sample right at the module's wake that read above half the blink's peak duty (0.65), so flashes under 20 ms are ignored now. **Not done: the installed app hasn't been asked for a blink with its logo off or its display asleep.** The user stopped that test to have this written and committed first, and decides on it after. By hand through the control link, only this much: the logo switched off (LED off, `Factor` 0), `working` lit nothing, `gone` ended the keep-awake, and the logo was switched back on. Also not: the lid open with every display asleep (whether the keyboard stays dark then can only be seen with the lid open), the lid closed with no display attached, and a whole night. **Installed 2026-12-06, after the livecheck runs:** ad-hoc "1.4.0", build 6, from this tree, the control carried over as below. The ad-hoc build 1 it replaced is `build/LogoLight-1.4.0-adhoc-b1.zip`, put back with `ditto -x -k`.
+
+**Checked through the installed app: the lid open, the built-in display asleep** (2026-12-06; the
+user unplugged the external display and opened the lid: "先测开盖 + 显示器睡着", chosen over "合盖 +
+不接外接屏", which sleeps the Mac). A throwaway script (`/tmp/logolight-scripts/open_lid_test2.py`,
+not in the repo) puts the display to sleep, sends `done` and `working` to the installed app, reads
+both LEDs from `ioreg -r -c AppleARMPWMDevice` (the `enabled` flag and the duty), wakes the display
+and waits for the unlock. **Two mistakes of mine first.** The first script switched the logo back
+on at its end whatever it had found, so the user, who had switched it off, found it on after the
+test and asked whether the app loses the switch: it doesn't, the script did. Measured with the
+second script: the switch off after the blink, with the screen still asleep, and off after the
+wake and the login (`probes/state`, `ControlLink.send(.state)`, prints what the app reports; it
+was switched back off for the user). And the first script read the LEDs by duty alone, which made
+a dark logo look lit (the register keeps its value while the LED is disabled); told of that
+flaw, I retracted the keyboard finding too, which the correct read then confirmed. **The keyboard
+lights with the flashes** with the lid open: enabled in 299 of 359 samples, a mean duty of 0.095
+against 0.128, dark only in the rest between groups (docs/corebrightnessd.md, "Switched off, and a
+sleeping display"). `LightEmitter.setLit` now follows every write with a Blank to the keyboards
+alone while `keepsKeyboardLit` is off. Without it the test measures 1.278 s of keyboard light
+(`FakeDaemon.keyboardLitTime`); with it, installed, the same test read the keyboard at 0.000,
+never enabled, the logo's six flashes as before, and the switch off before and after. A test was
+added for a wake during the blink: it carries on, and the logo is off after. **Flash pacing:** a
+group's flashes started 0.83 s apart (0.35 s planned), each rise waiting about 0.48 s at the
+display-ready gate while the built-in display sleeps with the lid open; with the lid closed and the
+external display asleep livecheck measured the usual pace. Not changed, as the user has the lid
+closed. livecheck wasn't run again for the keyboard change (it needs the logo on at its start and
+another display sleep; its display-asleep check would also count each flash as its own group at
+this pace): the installed app was measured instead; it has been since, below. The pacing was
+changed later that morning, at the user's wish ("A group's flashes came 0.83 s apart where the
+display shows no frame", below). **This session's
+hooks fire since about 05:49** (`working from zcode, session sess_9a78fd2c…` after each tool use); no `done` from it was
+in the log, so whether its `Stop` fires hasn't been seen. 354 tests.
+
+**A logo held at a level stayed lit while the built-in display slept with the lid open (fixed
+2026-12-06).** livecheck, rerun for the keyboard change, gave 48 checks, 4 failed, all from
+"display asleep: dark LED=0.054": held at brightness 0.5 by a fade, the logo stayed lit for as long
+as the display slept, as the app always behaved. **Two fixes missed first.** A Blank written at the
+sleep does nothing (the module is asleep by then), and 1.2 s later "Blank, then the module told
+awake" did nothing either; both passed their unit test because `FakeDaemon` had the module start a
+fade by itself at a client's wake. **Then five probes on the hardware failed with every order of
+writes**, and the daemon's log said only that no fade started, so its code was read
+(docs/corebrightnessd.md, "Switched off, and a sleeping display", which now says how): at every
+change of state, power, lid or nits the module starts a fade only if none toward the same target
+is under way, so a held level gets none, and after a client's event 2 only a state that *changes*
+starts one; and "display brightness zero", which the daemon sets at a sleep unless LogoLight's flat
+mapping is in effect, stops every fade until a real wake. The probes had no flat mapping; livecheck
+and the app do. `FakeDaemon` now follows that logic (`evaluate()`, with `fadeEnd`: nothing while
+asleep, nothing over a fade toward the same end), and `displayWoke()` starts nothing by itself.
+**The fix:** `LogoController.scheduleSleepDarken()` looks 1.2 s after a display sleep (after the
+daemon's own fade), and if no display is awake, no signal has the logo and `fadeLevel` is above
+0.001, `LightEmitter.darkenAfterSleep()` writes Blank (the module is asleep: it only sets the
+state), tells it awake, a hold toward lit (a change; nothing moves) and Blank (a change again; dark
+in 0.04 s), and puts the automatic duration back. Measured: "factor ramp 0.27 -> 0.00 over 0.040s",
+the PWM off 45 ms later, 1.34 s after the sleep. It runs with the logo switched off too, where
+nothing shows. 355 tests; the new one fails with the old order (checked by putting it back). The
+tests that race a fade against a sleep now expect the darkening's eight writes. **livecheck with the
+lid open then gave 48 checks, 0 failed:** the logo dark after the sleep, the keyboard at 0.000
+through every display-asleep blink, flashes 0.115-0.145 s. The pacing with the lid open is as it
+was: 0.83 s between flashes. A run with the screen locked and the display left to fall asleep by
+itself is worthless (26 checks, 5 failed, "no display is awake"): keep `caffeinate -d` through it.
+**Installed 2026-12-06, build 9 from commit 648ff47, and checked through the app with the lid
+open** (`/tmp/logolight-scripts/installed_sleepheld2.py`; the app's brightness was set to 0.5 for
+the run and put back, the switch left off as it was found): held at 0.053 duty, the logo was dark
+1.34 s after `pmset displaysleepnow` (0.79 s after the keyboard). A `done` with the display asleep
+blinked in three-flash groups 0.83 s apart, flashes 0.133-0.135 s, the keyboard enabled in 0 of 288
+samples, dark after `working`; the same with the logo switched off (0.134-0.154 s, 0 of 287), the
+switch off before the blink, after it and after the wake. With the app's own settings (brightness
+1, effect none, the user's) nothing is written at a sleep: the daemon's own fade ("factor ramp 1.00
+-> 0.00 over 0.170s") had the LED dark 0.20 s after pmset, and at the wake it was lit at full
+again.
+**Three probes were thrown away first**: one that left the logo switched off (the app quits with the
+user's setting), one that judged by the LED while it was off, and one that ran while a touch had
+woken the display. Judge by `LEPWMState.Factor`, switch the logo on at the start, and keep hands
+off. **The pacing wasn't changed:** the gate holds every rise from exactly 0, so avoiding it means
+parking the logo just above dark between flashes, which changes the flashes' shape; the user has
+the lid closed at night, where it doesn't happen. It was changed later that morning, at the user's
+wish: next paragraph.
+
+**A group's flashes came 0.83 s apart where the display shows no frame (fixed 2026-12-06, later that
+morning).** The user had set it aside (“先不管了。还要反汇编费劲”), then asked for every leftover to
+be fixed. The cause was known: corebrightnessd's display-ready gate holds every rise from exactly 0.
+**I had misread the code first.** A signal's flashes *are* timed from their rise (`waitingForRise`
+is on for anything with a `peak`), so each flash came at its full length, 0.5 s late: only its start
+was late. **The way around the gate** is never to rise from exactly 0 within a group: the dark step
+between two flashes ends just above dark and is held there
+(`LightEmitter.parkJustAboveDark(sleep:)`). The rest before the next group goes fully dark, so that
+group's first flash still waits. The fake daemon reproduces the hardware to 10 ms: with the fix
+turned off, the new test measures 0.832 s between flashes. **Keying it on "the module was woken for
+the display" wasn't enough.** A livecheck run with the screen locked and the display awake then
+showed the same hold: each rise from dark waited 0.04–0.17 s over the lock screen, and one group
+came 0.59 s apart. Nobody had seen it, because livecheck grouped flashes at 0.85 s and didn't
+measure the distance within a group (it does now, "pace", and prints how long each rise waited). So
+the rule is measured: if a group's first rise from dark waited more than 0.03 s
+(`LightEmitter.lastWaitForRise`; not held, it waits 0.01–0.02 s), that group's gaps end above dark.
+A first version, with a 0.08 s fall, had 8.5 ms to write the hold in (14 gaps went right, by luck);
+0.1 s gives two frames. That fall is visibly lit one frame longer than a quick one (flashes
+0.161–0.182 s against 0.137–0.153 s), so a flash before such a gap is lit for 0.025 s less and the
+gap is longer by as much. **The cost, to see by eye:** between two flashes of a group the LED reads
+0.3–1.8% duty for about 0.1 s, against a flash's 17.5% (about the logo at brightness 0.19, at its
+dimmest 0.03), and only where the flashes used to be 0.83 s apart. A park that misses ends dark, and
+its next rise waits as before. **livecheck, screen locked: 59 checks, 0 failed.** `done`'s flashes
+0.33–0.40 s apart in a group, with the display asleep and with it awake on the lock screen;
+`waiting`'s 0.27–0.40; flashes 0.144–0.176 s; the keyboard at 0.000 with the display asleep. 359
+tests. **Installed 2026-12-06, build 11 from commit ed1dec9, and checked through the app with the lid
+open** (`/tmp/logolight-scripts/installed_pace.py`; the app's brightness was set to 0.5 for the run
+and put back, the switch left off as it was found): on the lock screen with the display awake,
+`done` blinked in three groups of three, 0.32–0.40 s apart, and `waiting` in four groups of two,
+0.26–0.29 s apart, and the logo came back to 0.5 after `working`. With the display asleep, `done`'s
+flashes started 0.32–0.35 s apart (logo on and off), the LED reading 0.003–0.017 duty between them,
+the keyboard enabled in 0 of 287 and 0 of 288 samples, the switch off after; the held logo was dark
+1.33 s after the sleep, as before. **A first run of that script told nothing about the lock
+screen:** with the screen locked the display falls asleep again within seconds of a wake unless
+something keeps it awake, so the blink ended at one flash and the logo didn't come back after
+`working`. The script holds `caffeinate -d` through the run now, as livecheck's does.
+
+**Three follow-ups to that fix, same day.** (1) The parked level is a hold by a fade, so a display
+falling asleep in such a gap left it lit: no `signalLight` had been taken (the logo was on and a
+display awake, as over a lock screen), so nothing blanked it, and only the check 1.2 s after the
+sleep darkened it. `LogoController.displayDidSleep()` now blanks a blinking logo first. livecheck
+sleeps the display as a flash ends: the factor was 0.015 and 0.057 as it slept in two runs, the LED
+dark at once; through the installed app, 0.02 s after `pmset`. (2) A 0.1 s fall gave one frame under
+0.06, with 5 ms to write the hold in. With the app's 12 ms polls it missed once — the daemon log read
+0.71, 0.36, 0.17, 0.066, 0.019 as the fall's frames, the hold went in at +97 ms and the fade ended at
++102 ms — and a flash came 0.49–0.60 s late. The fall is now 0.12 s (two frames under the threshold,
+0.05 and 0.02) and read every 5 ms; the installed app's log then had 10 falls, 10 holds at 0.04–0.06,
+no misses. (3) The lock screen shows a frame at 1–4 ms usually, but at 253 ms now and then: rises
+held only now and then made parking flicker within a blink. From the first held rise of a blink the
+gaps now rest above dark until three group starts in a row rise at once; one flash already rising
+can still be late, which livecheck allows (one slow gap per blink). 363 tests, including one that
+toggles a held rise and checks when the gaps stop resting. **Installed build 14 from 8feebf8**, same
+lid-open setup: on the lock screen `done` came in three groups of three, 0.31–0.35 s apart, and
+`waiting` in four groups of two, 0.28–0.29 s apart; with the display asleep `done`'s flashes started
+0.31–0.33 s apart with the logo on and off, the LED reading 0.012–0.018 duty between them, the
+keyboard enabled in 0 of 286 and 0 of 287 samples, switch off after. A display sleeping mid-blink
+left the LED dark 0.02 s later. Also checked through the installed app: a logo held at 0.5 was dark
+1.33 s after the sleep and back at 0.054 duty (from 0.053), steady for 4 s after a real wake, not at
+full brightness (`/tmp/logolight-scripts/installed_heldwake.py`); settings put back, logo off.
+
+**The user's night setup, through the installed app (2026-12-06 12:05, build 14).** They reconnected
+the external display and closed the lid. With the lid closed, display 3 (`builtin=0`) awake, the app
+off, Brightness 1 / Effect none, and both power assertions held, `/tmp/logolight-scripts/night_check.py`
+put the monitor to sleep with `pmset displaysleepnow` and asked for `done` through the installed app
+with the logo off. It gave 11 flashes in 6 s, in groups 3 3 3 2 (the last cut short by the window),
+0.32–0.34 s apart, flashes 0.126–0.150 s; the LED read 0.000 between them — no parked ember here, as
+a rise from dark isn't held with the lid closed. The keyboard read 0.000 at 0 of 281 samples, the app
+reported off throughout, `working` left it dark, and after the wake the switch was still off (the
+keyboard dark as it stays behind the lid); `gone` forgot the test session. `pmset -g log` shows no
+new "Clamshell Sleep" entry for this run (the earlier ones were at 05:38–05:51). The display link
+retrained successfully at 12:04:51 and 12:06:00 ("ret=0x00000000 after 1 tries"), with no errors on
+the Mac's side. Snow on the monitor after some wakes remains what the user saw; nothing in the Mac's
+logs explains it, and it needs the monitor itself to judge.
+
+**A sleeping or unplugged external display puts a closed-lid Mac to sleep, LogoLight holding or
+not** (seen 2026-12-06 in `pmset -g log` and powerd's log; the user: "一会再说刚才的问题", so
+nothing is changed yet). The monitor hangs on a USB-C DP to HDMI converter, and when the display
+sleeps its HDMI HPD drops within a second: to macOS an unplug (docs/corebrightnessd.md, "Switched
+off, and a sleeping display"). 05:07:19: with the app quit for a probe, "Entering Sleep state due
+to 'Clamshell Sleep'" 6 s after `pmset displaysleepnow`. 05:38:02 and 05:51:37: with the app
+running and holding the lid's keep-awake, an HPD drop ended in "Entering DarkWake state due to
+'Clamshell Sleep'" ("EvaluateClamshell. Disable : 0"); 05:51:37 was the user unplugging the
+monitor, 05:38:02 isn't known. HID activity then gave a FullWake that lasted 10 s at a time until
+the HPD came back. Earlier the same night the app's hold kept the Mac awake through `pmset
+displaysleepnow`; why it didn't at these isn't known. The user saw snow on the monitor after some
+of these wakes; the Mac logged link training "after 1 tries" each time.
+
 **Not yet verified:**
+- What the logo looks like resting just above dark between two flashes of a group, where flashes
+  used to be 0.83 s apart (the lid open with the display asleep, or a lock screen that has held a
+  rise). By the LED's register it gives 1.2–1.8% of a flash's duty for about 0.1 s. Nobody has seen
+  it by eye; if it shows, the blinking changes are commits ed1dec9, 14ebc23 and 8feebf8, in that
+  order.
 - The live view animating in the real menu, now driven by a display link at 60 Hz. It has only
   been seen drawn offscreen, and `liveGlow` was checked through `tools/livecheck`.
-- A real display sleep and wake (not just calling the handlers): with a held brightness, the
-  logo should come back at that level, and the keyboard should go dark and relight. The lid
-  closing left a held level lit (docs/corebrightnessd.md, "The lid"), and a display sleep may
-  too: check that the logo goes dark.
+- The lid closing on a held logo, through the installed app; the unit tests and livecheck handle
+  it the same way as a display sleep (docs/corebrightnessd.md, "The lid").
 - A way to set the logo's brightness without holding a fade. The `DisplaySelect` route in
   `docs/corebrightnessd.md` turned out to be a dead end (the logo's module ignores the brightness
   keys it would route); `setProperty:withKey:andDisplay:`, which addresses one display, hasn't been

@@ -187,6 +187,10 @@ private final class AtSleep {
 
 @MainActor
 func fadeTests(_ t: TestHarness) async {
+    // What darkens a logo left lit when the display sleeps, a moment after it
+    // (`LightEmitter.darkenAfterSleep()`): pointed at dark while its module is asleep, the module told
+    // the display woke, a hold toward lit, which moves nothing, and Blank.
+    let sleepDarkening = ["fade=0.04", "blank", "power=2", "fade=\(1e9)", "unblank", "fade=0.04", "blank", "fade=0.0"]
     print("\nFades: stopping, holding and following")
 
     await t.test("a fade cancelled by the display sleeping, as its sleep ends, writes nothing more") {
@@ -205,7 +209,10 @@ func fadeTests(_ t: TestHarness) async {
             await settle(f)
             guard race.ran else { break }
             tried += 1
-            t.expectEqual(Array(f.daemon.log.dropFirst(race.logCount)), [])
+            // (The logo is lit here, so a moment after the sleep it's darkened: those eight writes
+            // are the sleep's own, after the fade has had its say.)
+            let after = Array(f.daemon.log.dropFirst(race.logCount))
+            t.expect(after == [] || after == Array(sleepDarkening), "wrote \(after)")
             t.expectEqual(f.daemon.fadeDuration, 0)
             t.expectEqual(f.daemon.keyboardState, 1)
         }
@@ -226,8 +233,14 @@ func fadeTests(_ t: TestHarness) async {
             await settle(f)
             guard race.ran else { break }
             tried += 1
-            let after = f.daemon.log.dropFirst(race.logCount)
-            t.expect(!after.contains("unblank"), "poll \(n): relit after the sleep: \(Array(after))")
+            var after = Array(f.daemon.log.dropFirst(race.logCount))
+            // (The logo is lit here, so a moment after the sleep it's darkened, with a hold that
+            // moves nothing: that isn't a relighting.)
+            let darkening = Array(sleepDarkening)
+            if let index = after.firstIndex(of: darkening[0]), Array(after[index...].prefix(darkening.count)) == darkening {
+                after.removeSubrange(index..<index + sleepDarkening.count)
+            }
+            t.expect(!after.contains("unblank"), "poll \(n): relit after the sleep: \(after)")
             t.expectEqual(f.daemon.keyboardState, 1)
             t.expectEqual(f.daemon.fadeDuration, 0)
         }

@@ -1,7 +1,8 @@
 import Foundation
 
 /// How the Control Center control talks to the running app: through a Mach port that the app serves,
-/// named after its bundle ID.
+/// named after its bundle ID. What AI agents are doing takes the same road (`LogoLight --signal`, sent
+/// by their plugins: see `AgentSignal`).
 ///
 /// The control runs in a sandboxed extension (`Controls/`), which may look up only this one name. Its
 /// entitlements, written by `scripts/build-app.sh`, say so. It never touches the logo itself: only the
@@ -13,6 +14,9 @@ public enum ControlLink {
     public static let kind = "Backlight"
     /// What the extension's bundle ID adds to the app's.
     public static let extensionSuffix = ".Controls"
+    /// The app's bundle ID unless it's built with another (`BUNDLE_ID`), which `LogoLight --signal`
+    /// looks for.
+    public static let defaultBundleID = "app.logolight.LogoLight"
 
     /// The port's name, for the app with this bundle ID.
     public static func portName(forApp bundleID: String) -> String { bundleID + ".control" }
@@ -22,6 +26,9 @@ public enum ControlLink {
         case state = 1
         case turnOn = 2
         case turnOff = 3
+        /// Tells the app what an AI agent's session is doing: the request's data is an `AgentSignal.Message`.
+        /// Answered with the state like any request.
+        case signal = 4
     }
 
     /// The app's answer, sent after it has started a change, not after the fade.
@@ -59,16 +66,16 @@ public enum ControlLink {
     /// and a caller that invalidates it when it's done would lose the other callers' answers.
     private static let sendLock = NSLock()
 
-    /// Sends `request` to the app with this bundle ID. It blocks until the answer comes, for up to twice
-    /// `timeout` (one wait to send, one for the answer), plus the time any other request in this
-    /// process takes.
-    public static func send(_ request: Request, toApp bundleID: String, timeout: Double = 1) -> Outcome {
+    /// Sends `request`, with `data` (a signal's), to the app with this bundle ID. It blocks until the
+    /// answer comes, for up to twice `timeout` (one wait to send, one for the answer), plus the time any
+    /// other request in this process takes.
+    public static func send(_ request: Request, data: Data = Data(), toApp bundleID: String, timeout: Double = 1) -> Outcome {
         sendLock.lock()
         defer { sendLock.unlock() }
         guard let port = CFMessagePortCreateRemote(nil, portName(forApp: bundleID) as CFString) else { return .notRunning }
         defer { CFMessagePortInvalidate(port) }
         var reply: Unmanaged<CFData>?
-        let result = CFMessagePortSendRequest(port, request.rawValue, nil, timeout, timeout,
+        let result = CFMessagePortSendRequest(port, request.rawValue, data as CFData, timeout, timeout,
                                               CFRunLoopMode.defaultMode.rawValue, &reply)
         let data = reply?.takeRetainedValue() as Data?
         switch result {
@@ -92,6 +99,10 @@ public final class ControlLinkServer {
     private let handler: Handler
     private var port: CFMessagePort?
 
+    /// Called with the data of a `.signal` request, before `handler` answers it. The app shows it
+    /// (`LogoController.signal(_:from:)`).
+    public var onSignal: (@MainActor (Data) -> Void)?
+
     /// Returns `nil` if the port can't be registered, e.g. because another copy of the app has it
     /// (or another server in this process).
     public init?(appBundleID: String, handler: @escaping Handler) {
@@ -100,10 +111,13 @@ public final class ControlLinkServer {
                                            retain: nil, release: nil, copyDescription: nil)
         var shouldFreeInfo: DarwinBoolean = false
         let name = ControlLink.portName(forApp: appBundleID) as CFString
-        guard let port = CFMessagePortCreateLocal(nil, name, { _, id, _, info in
+        guard let port = CFMessagePortCreateLocal(nil, name, { _, id, data, info in
             guard let info, let request = ControlLink.Request(rawValue: id) else { return nil }
             let server = Unmanaged<ControlLinkServer>.fromOpaque(info).takeUnretainedValue()
-            let state = MainActor.assumeIsolated { server.handler(request) }
+            let state = MainActor.assumeIsolated {
+                if request == .signal, let data { server.onSignal?(data as Data) }
+                return server.handler(request)
+            }
             return Unmanaged.passRetained(state.data as CFData)
         }, &context, &shouldFreeInfo) else { return nil }
         // In this process, the name's existing port comes back instead, without this context.

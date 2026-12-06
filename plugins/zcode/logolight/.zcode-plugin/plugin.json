@@ -1,0 +1,13 @@
+{
+  "name": "logolight",
+  "version": "1.4.0",
+  "description": "Blinks the MacBook's Apple logo when ZCode finishes a response or waits for you, with the lid closed too.",
+  "description_i18n": {
+    "zh-CN": "ZCode 完成回复或等待你操作时，让 MacBook 的苹果灯闪烁，合上盖子也有效。"
+  },
+  "author": {
+    "name": "Ark0N",
+    "url": "https://github.com/Ark0N"
+  },
+  "license": "MIT"
+}
