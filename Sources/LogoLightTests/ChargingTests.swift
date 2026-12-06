@@ -271,6 +271,7 @@ func chargingTests(_ t: TestHarness) async {
         f.controller.setBreathesWhileCharging(true)
         f.mac.displayAwake = false
         f.controller.displayDidSleep()
+        await settle() // the logo is lit here: it's darkened a moment after the sleep
         let sent = f.daemon.log.count
         f.battery.isCharging = true
         f.controller.batteryDidChange()

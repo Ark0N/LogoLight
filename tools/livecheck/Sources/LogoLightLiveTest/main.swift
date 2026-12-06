@@ -29,6 +29,14 @@
 // checks Lit with Lid Closed instead, with an external display attached. It asks aloud for the
 // lid to be closed (a `!` command in Claude Code shows its output only at the end), runs for
 // about a minute with it closed, then asks for it to be opened. Ctrl-C restores normal lighting.
+//
+//   .build/debug/LogoLightLiveTest --signal    # only AI agents' signals (about 35 s): `done` and `waiting` blink at
+//                                               # full brightness in groups of three flashes and of two, and `working`
+//                                               # brings the brightness or the effect back. Whatever the lid is: with it
+//                                               # closed, also behind it with Lit with Lid Closed off; then with the logo
+//                                               # switched off
+//                                               # --display-sleep adds every display asleep (about 25 s more: the
+//                                               # screen goes dark meanwhile and comes back by itself)
 
 import CoreGraphics
 import Foundation
@@ -547,6 +555,293 @@ func isBuiltInOnline() -> Bool { LogoStatusReader().isDisplayAwake() == true }
 
 if CommandLine.arguments.contains("--lid") {
     await lidCheck()
+    finish()
+}
+
+// MARK: - AI agents' signals (also alone, with --signal)
+
+/// Flashes `signal` for `seconds` and prints its groups of flashes: `done` has three, `waiting` two, each
+/// about its planned length (a flash is timed from when the logo starts to rise, as Morse code's are)
+/// and at full brightness, whatever the brightness. With the lid closed the keyboard must stay dark;
+/// with it open, its duty is only printed.
+/// With `light`, the logo is measured by its LED instead of the fade level, as it must be while the
+/// logo is switched off (the level goes on moving, unseen) or a display sleeps: a flash is the LED
+/// above a duty of 0.03 (a flash to full gives 0.17 at least), for 20 ms at least (at a wake of its
+/// module the LED reads high for one sample). The first flash must be no longer than the others':
+/// switched on before it's dark, the logo would glow into the first flash.
+/// `keyboardDark`: the keyboard must stay dark although the lid is open (every display asleep).
+@MainActor func blink(_ signal: AgentSignal, _ label: String, seconds: Double = 4.5, light: Bool = false,
+                      keyboardDark: Bool = false) async {
+    let keyboardBefore = keyboardDuty()
+    var keyboardLo = keyboardBefore, peak = 0.0
+    var samples: [(t: Double, f: Double)] = []
+    // How long each rise from dark waited at corebrightnessd's display-ready gate.
+    var waits: [Double] = []
+    var lastWait: Double?
+    let t0 = Date()
+    controller.signal(signal)
+    while Date().timeIntervalSince(t0) < seconds {
+        let t = Date().timeIntervalSince(t0), f = light ? logoDuty() : factor()
+        peak = max(peak, f); keyboardLo = min(keyboardLo, keyboardDuty())
+        samples.append((t, f))
+        if let wait = controller.lastWaitForRise, wait != lastWait { waits.append(wait); lastWait = wait }
+        await wait(0.004)
+    }
+    // A flash is above half of the full range. From the LED, whose full duty depends on the light
+    // and on how warm it is (and which reads high for a frame now and then), above a fixed duty.
+    let half = light ? 0.03 : 0.5
+    var spans: [(start: Double, length: Double)] = []
+    var litSince: Double?
+    for sample in samples {
+        if sample.f > half, litSince == nil { litSince = sample.t }
+        if sample.f <= half, let start = litSince { spans.append((start, sample.t - start)); litSince = nil }
+    }
+    if light { spans.removeAll { $0.length < 0.02 } }
+    if light {
+        // The blinking goes on after the window (what comes after it is checked once it's over), so
+        // all it says about darkness is in the first flash: a glow before it would lengthen it.
+        let first = spans.first?.length ?? 0
+        print(String(format: "%-46@ first flash %.3f s %@  peak %.3f %@", label as NSString,
+                     first, verdict(first <= 0.2, "\(label): dark to begin with"), peak,
+                     verdict(peak >= 0.05, "\(label): LED lit")))
+    }
+    // A new group where the dark before a flash is long. Within a group it's about 0.2 s; between
+    // groups about 1.04 s, or 1.5 s with the lid open and the built-in display asleep, where each
+    // group's first rise, from exactly dark, waits at corebrightnessd's display-ready gate.
+    var groups: [[(start: Double, length: Double)]] = []
+    for span in spans {
+        if let last = groups.last?.last, span.start - last.start - last.length < 0.85 { groups[groups.count - 1].append(span) }
+        else { groups.append([span]) }
+    }
+    let expected = signal == .done ? 3 : 2
+    let planned = signal.cycle.filter(\.lit).map { $0.fade + $0.hold }
+    let whole = Array(groups.dropLast()) // the last may be cut short by the time
+    let counted = !whole.isEmpty && whole.allSatisfy { $0.count == expected }
+    // Every flash but the first is measured against its length. The first rise from dark is the one
+    // corebrightnessd holds back until a frame is shown (up to 0.65 s behind a closed lid: docs/
+    // corebrightnessd.md, "The lid"), and then it can come at a jump, which makes that flash longer.
+    // The app has its menu bar icon show a frame for it (`onRiseFromDark`); there's none here.
+    let errors = whole.enumerated().flatMap { group, spans in
+        zip(spans, planned).enumerated().compactMap { i, pair in (group == 0 && i == 0) ? nil : abs(pair.0.length - pair.1) }
+    }
+    let worst = errors.max() ?? 99
+    // How far apart the flashes of a group start: about 0.35 s. A rise from exactly dark that waits
+    // at corebrightnessd's display-ready gate makes it 0.83 s.
+    let gapsInGroups = whole.flatMap { group in zip(group, group.dropFirst()).map { $1.start - $0.start } }
+    let pace = gapsInGroups.max() ?? 0
+    // Over a lock screen a frame comes late now and then: the first rise that was held makes the gaps
+    // rest above dark from then on (`LogoAnimator`), but the one flash that was already rising from
+    // dark can't be recalled. Allow that one slow gap per blink, and none over 0.85 (a new group).
+    let slow = gapsInGroups.filter { $0 > 0.5 }.count
+    print(String(format: "%-46@ %d flashes in %.1f s, in groups of %@ %@  a flash %.3f...%.3f s (planned %.2f, worst off %.3f) %@  peak %.3f %@  the first %.3f s  up to %.2f s apart in a group %@",
+                 label as NSString, spans.count, seconds, groups.map { String($0.count) }.joined(separator: " ") as NSString,
+                 verdict(counted, "\(label): groups"),
+                 spans.map(\.length).min() ?? 0, spans.map(\.length).max() ?? 0, planned[0], worst,
+                 // From the LED, a flash that ends just above dark fades over four frames, not two: 0.13-0.18 s.
+                 verdict(worst <= (light ? 0.05 : 0.04), "\(label): flash lengths"), peak,
+                 light ? "" : verdict(peak >= 0.97, "\(label): peak"), spans.first?.length ?? 0,
+                 pace, verdict(slow <= 1 && pace < 0.85, "\(label): pace (\(slow) slow)", bad: "SLOW")))
+    let keyboard = emitter.isLidClosed == true || keyboardDark
+        ? verdict(keyboardLo <= 0.005, "\(label): keyboard", good: "dark", bad: "LIT") : ""
+    print(String(format: "  keyboard min %.3f (before %.3f) %@", keyboardLo, keyboardBefore, keyboard))
+    if !waits.isEmpty {
+        print(String(format: "  rises from dark waited %@ s", waits.map { String(format: "%.2f", $0) }.joined(separator: " ")))
+    }
+    // With the lid open and the built-in display asleep, the logo rests just above dark between two
+    // flashes of a group, so the next rise isn't one from exactly dark (`parkJustAboveDark`). What
+    // the LED gives then: its duty between the two flashes, which must stay under a flash's.
+    if light, keyboardDark {
+        var between: [(lo: Double, hi: Double)] = []
+        for group in groups {
+            for (first, second) in zip(group, group.dropFirst()) {
+                let duties = samples.filter { $0.t > first.start + first.length + 0.015 && $0.t < second.start - 0.015 }.map(\.f)
+                if !duties.isEmpty { between.append((duties.min()!, duties.max()!)) }
+            }
+        }
+        let worst = between.map(\.hi).max() ?? -1
+        print(String(format: "  between a group's flashes the LED reads %@  %@", between.map { String(format: "%.3f…%.3f", $0.lo, $0.hi) }.joined(separator: "  "),
+                     verdict(worst >= 0 && worst <= half, "\(label): dark between a group's flashes", bad: "LIT")))
+    }
+}
+
+/// The signals against the real logo, from it held at brightness 0.5. `done` and `waiting` blink in
+/// groups of three flashes and of two, in place of the brightness and in place of an effect, and
+/// `working` brings the brightness or the effect back. Run with the lid closed, it goes on with Lit
+/// with Lid Closed off, as a user has it who never lit the logo behind the lid: dark there, until a
+/// signal lights it, and dark again after the signal.
+@MainActor func signalCheck() async {
+    let lidClosed = emitter.isLidClosed == true
+    func line(_ label: String, expected: Double) {
+        if lidClosed { reportLid(label, expected: expected) } else { report(label, expected: expected) }
+    }
+    print("start: setting=\(String(describing: emitter.setting)) factor=\(factor()) lid closed (daemon)=\(String(describing: emitter.isLidClosed)) "
+          + "external display awake=\(String(describing: LogoStatusReader().isExternalDisplayAwake())) keyboard=\(String(format: "%.3f", keyboardDuty()))")
+    controller.restoreNormalLighting(); await wait(0.6)
+    controller = LogoController.live()
+    controller.start(brightness: 0.5, effect: .none, lightsWithLidClosed: lidClosed); await wait(1.5)
+    line("brightness 0.5", expected: level(0.5))
+
+    await blink(.done, "done at brightness 0.5")
+    controller.signal(.working); await wait(1.2)
+    line("  working -> back to brightness", expected: level(0.5))
+    await blink(.waiting, "waiting at brightness 0.5")
+    controller.signal(.working); await wait(1.2)
+    line("  working -> back to brightness", expected: level(0.5))
+
+    controller.setEffect(.pulse)
+    await blink(.waiting, "waiting in place of Pulse")
+    controller.signal(.working); await wait(0.5)
+    await sample("  working -> Pulse again", seconds: 4, peak: level(0.5))
+    controller.setEffect(.none); await wait(1.2)
+    line("  effect None -> back to brightness", expected: level(0.5))
+
+    if lidClosed {
+        controller.setLightsWithLidClosed(false); await wait(1.2)
+        line("lid closed, option off: dark", expected: 0)
+        await blink(.done, "lid closed, option off: done")
+        controller.signal(.working); await wait(1.2)
+        line("  working -> dark again", expected: 0)
+        await blink(.waiting, "lid closed, option off: waiting")
+        controller.signal(.working); await wait(1.2)
+        line("  working -> dark again", expected: 0)
+    } else {
+        print("(with the lid closed, this also checks the blinking behind it with Lit with Lid Closed off)")
+    }
+    // With the logo switched off: it's on for the blinking only, and off again after. The LED gives
+    // the measure: off, the fade level goes back to 1, unseen.
+    await switchLogo(.off); await wait(0.8)
+    reportOff("logo off")
+    await blink(.done, "logo off: done", light: true)
+    controller.signal(.working); await wait(1.2)
+    reportOff("  working -> off again")
+    await blink(.waiting, "logo off: waiting", light: true)
+    controller.signal(.working); await wait(1.2)
+    reportOff("  working -> off again")
+
+    // On again, as it was: the display-asleep checks switch it off once more, and back on.
+    await switchLogo(.on); await wait(0.8)
+    if CommandLine.arguments.contains("--display-sleep") { await asleepCheck() }
+    controller.restoreNormalLighting(); await wait(0.8)
+    line("restoreNormalLighting", expected: lidClosed ? 0 : 1)
+}
+
+/// For a logo that's switched off: its LED must be off, whatever its fade level says.
+@MainActor func reportOff(_ label: String) {
+    let led = logoDuty()
+    print(String(format: "%-46@ LED=%.3f factor=%.3f setting=%@ %@", label as NSString, led, factor(),
+                 String(describing: emitter.setting ?? nil), verdict(led == 0 && emitter.setting == .off, label)))
+}
+
+/// The signals with every display asleep, which has corebrightnessd keep the logo dark until its
+/// module is told the display woke. The display is put to sleep (`pmset displaysleepnow`), and woken
+/// at the end (`caffeinate -u`): the screen is dark for about 20 s. The Mac is kept from idle sleep
+/// meanwhile (`caffeinate -i`), as the app keeps it for a session. The LED gives the measure.
+@MainActor func asleepCheck() async {
+    let reader = LogoStatusReader()
+    guard reader.isDisplayAwake() == true || reader.isExternalDisplayAwake() == true else {
+        print("(no display is awake to put to sleep: the sleeping-display checks are skipped)")
+        return
+    }
+    if emitter.setting == .off { await switchLogo(.on); await wait(0.8) }
+    func run(_ executable: String, _ arguments: String...) {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = FileHandle.nullDevice
+        try? process.run()
+    }
+    run("/usr/bin/caffeinate", "-i", "-t", "90")
+    run("/usr/bin/pmset", "displaysleepnow")
+    var asleep = false
+    for _ in 0..<100 {
+        await wait(0.2)
+        if reader.isDisplayAwake() != true, reader.isExternalDisplayAwake() != true { asleep = true; break }
+    }
+    print(verdict(asleep, "display asleep", bad: "STILL AWAKE"))
+    // As the app gets it: its notification comes as the display falls asleep, not 1.5 s later.
+    if asleep { controller.displayDidSleep() }
+    guard asleep else {
+        run("/usr/bin/caffeinate", "-u", "-t", "1")
+        await wait(1)
+        controller.displayDidWake()
+        return
+    }
+    // The logo should be dark by now (by corebrightnessd itself, or by the app a moment after the
+    // sleep, from a level held by a fade); if it isn't, its LED is printed over the time.
+    var trace: [Double] = []
+    for _ in 0..<42 { trace.append(logoDuty()); await wait(0.06) }
+    func line(_ label: String, setting: LogoIllumination?) {
+        let led = logoDuty()
+        print(String(format: "%-46@ LED=%.3f setting=%@ %@", label as NSString, led, String(describing: emitter.setting ?? nil),
+                     verdict(led == 0 && emitter.setting == setting, label)))
+    }
+    line("display asleep: dark", setting: .on)
+    if logoDuty() != 0 { print("  LED over the 2.5 s after the sleep: \(trace.map { String(format: "%.3f", $0) }.joined(separator: " "))") }
+    await blink(.done, "display asleep: done", light: true, keyboardDark: true)
+    controller.signal(.working); await wait(1.2)
+    line("  working -> dark again", setting: .on)
+    await blink(.waiting, "display asleep: waiting", light: true, keyboardDark: true)
+    controller.signal(.working); await wait(1.2)
+    line("  working -> dark again", setting: .on)
+    // Off as well, then back on: a wake finds the logo as the user has it.
+    await switchLogo(.off); await wait(0.8)
+    await blink(.done, "display asleep, logo off: done", light: true, keyboardDark: true)
+    controller.signal(.working); await wait(1.2)
+    reportOff("  working -> off again")
+
+    run("/usr/bin/caffeinate", "-u", "-t", "1")
+    var awake = false
+    for _ in 0..<75 {
+        await wait(0.2)
+        if reader.isDisplayAwake() == true || reader.isExternalDisplayAwake() == true { awake = true; break }
+    }
+    print(verdict(awake, "display awake again", bad: "STILL ASLEEP"))
+    guard awake else { return }
+    await wait(1.5)
+    controller.displayDidWake(); await wait(1.2)
+    reportOff("  awake: the logo is still off")
+    await switchLogo(.on)
+
+    // A display falling asleep while a signal blinks. A flash under way goes dark by corebrightnessd's
+    // own fade; a logo resting just above dark between two flashes is a held level, which that
+    // leaves, so the app blanks it as the display sleeps. The screen usually shows no frame here
+    // (locked, idle), so the gaps of a group rest above dark, and the sleep is asked for as a flash
+    // ends, to land there. The LED must be dark 1.5 s after the sleep at the latest (the check after
+    // a sleep, `scheduleSleepDarken()`, is the backstop).
+    run("/usr/bin/caffeinate", "-d", "-t", "40")
+    await wait(1.5)
+    controller.signal(.waiting)
+    var seenFlash = false
+    let blinking = Date()
+    while Date().timeIntervalSince(blinking) < 2.5 {
+        let duty = logoDuty()
+        if duty > 0.1 { seenFlash = true }
+        if seenFlash, duty < 0.03 { break }
+        await wait(0.004)
+    }
+    let asItSlept = factor()
+    run("/usr/bin/pmset", "displaysleepnow")
+    controller.displayDidSleep()
+    var lastLit: Double?
+    let slept = Date()
+    while Date().timeIntervalSince(slept) < 2.5 {
+        if logoDuty() != 0 { lastLit = Date().timeIntervalSince(slept) }
+        await wait(0.02)
+    }
+    print(String(format: "  display asleep mid-blink (factor %.3f as it slept): LED last lit %.2f s after the sleep %@",
+                 asItSlept, lastLit ?? -1, verdict(lastLit.map { $0 <= 1.5 } ?? true, "display asleep mid-blink: dark", bad: "LIT")))
+    run("/usr/bin/caffeinate", "-u", "-t", "1")
+    for _ in 0..<75 {
+        await wait(0.2)
+        if reader.isDisplayAwake() == true || reader.isExternalDisplayAwake() == true { break }
+    }
+    await wait(1.5)
+    controller.displayDidWake(); await wait(1.2)
+}
+
+if CommandLine.arguments.contains("--signal") {
+    await signalCheck()
     finish()
 }
 

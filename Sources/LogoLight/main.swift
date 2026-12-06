@@ -1,6 +1,13 @@
 import AppKit
 import LogoLightCore
 
+// A signal for the running app, from an AI agent's plugin (see `AgentSignal`): handed on, then exit.
+if let status = AgentSignal.exitStatus(for: CommandLine.arguments,
+                                       bundleID: Bundle.main.bundleIdentifier ?? ControlLink.defaultBundleID,
+                                       send: { _ = ControlLink.send(.signal, data: $0.data, toApp: $1, timeout: 0.5) }) {
+    exit(status)
+}
+
 // The lid guard (see `LidSleepBlocker`): no app, it only waits for the app that started it to exit.
 if let index = CommandLine.arguments.firstIndex(of: LidSleep.guardArgument),
    CommandLine.arguments.indices.contains(index + 1), let pid = pid_t(CommandLine.arguments[index + 1]) {

@@ -1,0 +1,11 @@
+{
+  "name": "logolight",
+  "version": "1.4.0",
+  "description": "Blinks the MacBook's Apple logo when pi finishes a response or waits for you, with the lid closed too.",
+  "license": "MIT",
+  "pi": {
+    "extensions": [
+      "./extensions/logolight.ts"
+    ]
+  }
+}

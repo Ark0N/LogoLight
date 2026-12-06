@@ -1,0 +1,119 @@
+{
+  "hooks": {
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "/bin/sh",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/logolight-agent",
+              "working",
+              "--agent",
+              "zcode",
+              "--session",
+              "${CLAUDE_SESSION_ID}"
+            ],
+            "timeoutMs": 2000
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "^(AskUserQuestion|ExitPlanMode)$",
+        "hooks": [
+          {
+            "type": "process",
+            "command": "/bin/sh",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/logolight-agent",
+              "waiting",
+              "--agent",
+              "zcode",
+              "--session",
+              "${CLAUDE_SESSION_ID}"
+            ],
+            "timeoutMs": 2000
+          }
+        ]
+      }
+    ],
+    "PermissionRequest": [
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "/bin/sh",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/logolight-agent",
+              "waiting",
+              "--agent",
+              "zcode",
+              "--session",
+              "${CLAUDE_SESSION_ID}"
+            ],
+            "timeoutMs": 2000
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "/bin/sh",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/logolight-agent",
+              "working",
+              "--agent",
+              "zcode",
+              "--session",
+              "${CLAUDE_SESSION_ID}"
+            ],
+            "timeoutMs": 2000
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "/bin/sh",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/logolight-agent",
+              "working",
+              "--agent",
+              "zcode",
+              "--session",
+              "${CLAUDE_SESSION_ID}"
+            ],
+            "timeoutMs": 2000
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "process",
+            "command": "/bin/sh",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/logolight-agent",
+              "done",
+              "--agent",
+              "zcode",
+              "--session",
+              "${CLAUDE_SESSION_ID}"
+            ],
+            "timeoutMs": 2000
+          }
+        ]
+      }
+    ]
+  }
+}

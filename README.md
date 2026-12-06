@@ -67,7 +67,9 @@
       <br><br>
       <b>Steps aside for Codeman</b><br>
       <a href="https://getcodeman.com">Codeman</a>'s Mac app can show what your AI coding agents are doing on the logo. While it does, LogoLight pauses, and picks up where it left off when Codeman is done.
-    </td>
+      <br><br>
+      <b>Blinks for AI agents</b><br>
+      ZCode, pi or another AI coding agent makes the logo blink when it has finished (three flashes) and when it's waiting for you to answer or allow something (two flashes, until you do). With the lid closed too, and with the logo switched off. <a href="#blinking-for-ai-agents">Set it up once</a>.    </td>
   </tr>
 </table>
 
@@ -207,6 +209,43 @@ A Codeman that was killed leaves the file behind, but its process is gone, so th
 The `LogoLightStepsAsideForCodeman` key in the app's Info.plist is how Codeman knows this LogoLight
 steps aside: with an older LogoLight running, Codeman leaves the logo to it.
 
+#### Blinking for AI agents
+
+An AI coding agent can have the logo blink when it has finished a response and when it's waiting
+for you, so you can tell from across the room, with the lid closed too. The interface is one command
+of the app, which tells the running LogoLight what the agent is doing:
+
+```sh
+/Applications/LogoLight.app/Contents/MacOS/LogoLight --signal working   # the agent started on a request: nothing blinks
+/Applications/LogoLight.app/Contents/MacOS/LogoLight --signal waiting   # the agent is waiting for you: two flashes, until you answer (5 min at most)
+/Applications/LogoLight.app/Contents/MacOS/LogoLight --signal done      # the agent finished: three flashes for 20 s
+```
+
+Every agent needs a small plugin that runs it at the right moments. `--agent` and `--session` say
+who is calling: every agent's every session counts by itself, as several run at once. There are
+plugins for ZCode and for pi, and [plugins/README.md](plugins/README.md) has the rest of the
+interface, what each of them sends, and how to write one for another agent.
+
+- **ZCode**: download this repository and unzip it. In ZCode, open **Plugin Marketplace**, click
+  **Add → Add Plugin Marketplace** and paste the path to its `plugins/zcode` directory. Then, under
+  **Personal**, open **LogoLight** and click **Install**. Sessions started after that have it.
+- **pi**, from the repository's directory: `pi install ./plugins/pi`. pi loads the plugin from where
+  it is, so the directory has to stay.
+
+The command exits at once, and says nothing and exits with 0 when LogoLight isn't running, so a
+plugin never fails for it. Any agent that can run a command can use it. The flashes are at full
+brightness, whatever your brightness, in place of your effect, which comes back after them (a
+waiting blink ends as soon as the agent carries on). With **Lit with Lid Closed** off and the lid
+closed, the logo lights up for the flashing and goes dark again after. With no display attached,
+LogoLight keeps your Mac awake behind the closed lid on power while the agent is working, as Lit
+with Lid Closed does, so it can blink when the agent is done or waiting, with the logo switched
+off too. With the logo switched off, or every display asleep, it lights up for the flashing only
+and is dark again after. Where the display shows no frame (a sleeping display with the lid open, or
+a lock screen), corebrightnessd's display-ready gate would hold each rise from dark, so a blink's
+gaps rest just above dark instead, and the flashes keep their distance; see
+[docs/agent-signals.md](docs/agent-signals.md). Nothing blinks while Codeman has it. To see what arrives:
+`log stream --info --predicate 'process == "LogoLight" AND category == "signal"'`.
+
 #### Reading the state
 
 The setting is read from `corebrightnessd` (`LEBacklightMode`). The logo's `bklb-backlight` PWM
@@ -296,6 +335,8 @@ App Sandbox, which rules out both direct control and the admin-command fallback.
 | `scripts/deploy-site.sh` | Checks the website and its download, then publishes it (`make deploy`) |
 | `site` | The website, [logolight.app](https://logolight.app) (Cloudflare Workers static assets) |
 | `docs/corebrightnessd.md` | Research notes: the keys, the fade curve, holding a level |
+| `docs/agent-signals.md` | The interface for AI agents' signals: the command, what the app does with each signal, how to write a plugin |
+| `plugins` | The plugins that use it: [ZCode's and pi's](plugins/README.md) |
 | `tools/probes` | The command-line tools used for that research |
 | `tools/livecheck` | Checks brightness and effects against the real logo |
 | `CLAUDE.md` | Notes for picking up work on the project |

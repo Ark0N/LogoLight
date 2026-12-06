@@ -91,6 +91,9 @@ public final class LogoAnimator {
     /// The Morse message being sent, if any. While it's set it takes the place of the effect, which
     /// keeps its value and comes back when the message is done or stopped.
     public private(set) var morse: MorseMessage?
+    /// The agent signal blinking in place of the effect and of any Morse message, while one is set (see
+    /// `AgentSignal`). The owner sets it (`showSignal(_:)`) and resumes or pauses.
+    public private(set) var signal: AgentSignal?
     /// Called when `morse` ends by itself: a message sent once has finished, or was interrupted (the
     /// logo turned off, the display slept). Not called for `stopMorse()`.
     public var onMorseEnded: (@MainActor () -> Void)?
@@ -139,19 +142,40 @@ public final class LogoAnimator {
     /// The fade level for the current brightness.
     public var level: Double { Self.level(forBrightness: brightness) }
 
+    /// A rise from dark that waited longer than this was held at corebrightnessd's display-ready gate:
+    /// not held, the logo starts rising about 20 ms after it's written, and the rise is seen at the
+    /// next poll (`LightEmitter.lastWaitForRise`). Held, it waits for the display to show a frame,
+    /// or for 0.5 s.
+    static let gateHold = 0.03
+
+    /// How many rises from dark in a row, none of them held at the gate, say the display shows
+    /// frames again, after one didn't. Over a lock screen a frame usually comes in 25 ms, and at
+    /// times only after 0.2–0.5 s: one rise that was held stands for the blink for a while, so that
+    /// a group's flashes don't go by fits and starts.
+    static let steadyRises = 3
+
     /// Chooses an effect without starting it.
     public func select(_ effect: LogoEffect) {
         self.effect = effect
     }
 
+    /// Makes `resume()` play `signal` in place of the effect or a Morse message, blinking over and over,
+    /// or what was chosen again when it's `nil`. Nothing starts here: the owner resumes or pauses.
+    public func showSignal(_ signal: AgentSignal?) {
+        self.signal = signal
+    }
+
     /// Starts (or restarts) the active effect (the chosen one, or its stand-in), or with no effect, fades
-    /// to the chosen brightness. An effect starts with the step that leads away from where the logo is:
-    /// a rise when it's dark (e.g. just turned on), a fall when it's lit (e.g. relit by a wake).
+    /// to the chosen brightness. A signal (`showSignal(_:)`) blinks in place of either. An effect starts
+    /// with the step that leads away from where the logo is: a rise when it's dark (e.g. just turned on),
+    /// a fall when it's lit (e.g. relit by a wake).
     public func resume() {
         let effect = activeEffect
         // The sound source is kept listening when the Sound effect carries on, e.g. after a wake.
         cancel(keepingSound: morse == nil && effect == .sound)
-        if let morse {
+        if let signal {
+            playSignal(signal)
+        } else if let morse {
             playMorse(morse)
         } else if effect == .none {
             adjustBrightness(over: transitionDuration)
@@ -193,6 +217,15 @@ public final class LogoAnimator {
         play(MorseCode.steps(for: message.text), leadIn: leadIn, peak: 1)
     }
 
+    /// Blinks a signal at full brightness, over and over until it's stopped. From lit, the logo first
+    /// goes dark, so the flashes read as flashes from the first. Like Morse code, each flash is timed
+    /// from when the logo starts to rise, so a rise corebrightnessd holds back only delays it.
+    private func playSignal(_ signal: AgentSignal) {
+        let isDark = (emitter.fadeLevel ?? 1) < 0.05
+        let leadIn = isDark ? [] : [FadeStep(lit: false, fade: 0.3, hold: 0.3)]
+        play(signal.cycle, leadIn: leadIn, peak: 1, repeats: true)
+    }
+
     /// Applies a new brightness. A playing effect picks it up at its next step.
     public func brightnessDidChange() {
         guard !isPlaying else { return }
@@ -224,10 +257,11 @@ public final class LogoAnimator {
     }
 
     /// Plays `leadIn` once, then `cycle` over and over: an effect until it's stopped, a Morse message
-    /// (which has a `peak`) while its loop is on, which can be switched while it plays. Lit steps go to
-    /// `peak`, or the chosen brightness without one. A message that ends (its loop off at the end of
-    /// a pass) is cleared, and what was there before resumes (the effect or the brightness).
-    private func play(_ cycle: [FadeStep], leadIn: [FadeStep] = [], peak: Double? = nil) {
+    /// (which has a `peak`) while its loop is on, which can be switched while it plays, or a signal's
+    /// blinking (`repeats`), until it's stopped. Lit steps go to `peak`, or the chosen brightness without
+    /// one. A message that ends (its loop off at the end of a pass) is cleared, and what was there
+    /// before resumes (the effect or the brightness).
+    private func play(_ cycle: [FadeStep], leadIn: [FadeStep] = [], peak: Double? = nil, repeats: Bool = false) {
         isPlaying = true
         let cycleHold = cycle.reduce(0) { $0 + $1.hold }
         task = Task { [weak self] in
@@ -236,8 +270,14 @@ public final class LogoAnimator {
             // Heartbeat's short holds can't absorb its beats' easing, but its rest can.
             var owed = 0.0
             var steps = leadIn + cycle
+            // Whether the gaps of a group rest just above dark (see `parks`, below): from the first
+            // rise from dark that was held at the gate, until `steadyRises` in a row weren't.
+            var gapsRest = false
+            var steadyRises = 0
             playing: while true {
-                for step in steps {
+                // The lead-in is played once; the cycles follow.
+                let cycleStarts = steps.count - cycle.count
+                for (index, step) in steps.enumerated() {
                     guard let self, !Task.isCancelled else { return }
                     // The display can go away without a sleep notification, e.g. when the lid is
                     // closed with an external display attached. Stop until the next wake.
@@ -247,11 +287,45 @@ public final class LogoAnimator {
                         // from when the logo moves: a rise corebrightnessd holds back delays the rest
                         // of the message, rather than cutting a dot short or squeezing the next gap.
                         let exact = peak != nil
+                        // A signal's dark step between two flashes of a group ends just above dark
+                        // when a rise from dark has been held at corebrightnessd's display-ready gate,
+                        // which is to say the display shows no frame: asleep with the lid open, or
+                        // showing a lock screen that draws one now and then. From exactly dark, every
+                        // rise waited there for its whole 0.5 s (measured: 0.83 s between flashes,
+                        // 0.35 s planned); from just above dark it starts at once. The rest before the
+                        // next group isn't followed by a flash here, and goes fully dark.
+                        @MainActor func parks(_ index: Int) -> Bool {
+                            guard repeats, gapsRest, index >= cycleStarts, index + 1 < steps.count,
+                                  !steps[index].lit, steps[index + 1].lit else { return false }
+                            return true
+                        }
+                        if parks(index) {
+                            // Its planned time from the start of its fall, and what the flash before
+                            // it gave up.
+                            let took = try await self.emitter.parkJustAboveDark(sleep: self.sleep)
+                            try await self.sleep(max(0, step.fade + step.hold + LightEmitter.parkExtraLight - took))
+                            continue
+                        }
+                        let fromDark = exact && step.lit && (self.emitter.fadeLevel ?? 1) <= 0
                         let took = try await self.emitter.timedFade(to: step.lit ? peak ?? self.level : 0,
                                                                     over: step.fade, sleep: self.sleep,
                                                                     waitingForRise: exact)
                         if exact {
-                            try await self.sleep(step.hold)
+                            // A rise from exactly dark that waited this long was held at the gate
+                            // (see `parks`, above).
+                            if fromDark {
+                                if (self.emitter.lastWaitForRise ?? 0) > Self.gateHold {
+                                    gapsRest = true
+                                    steadyRises = 0
+                                } else if gapsRest {
+                                    steadyRises += 1
+                                    if steadyRises >= Self.steadyRises { gapsRest = false }
+                                }
+                            }
+                            // Lit for less time before a fall to just above dark, which is visibly
+                            // lit for longer (LightEmitter.parkExtraLight).
+                            let shorter = parks(index + 1) ? LightEmitter.parkExtraLight : 0
+                            try await self.sleep(max(0, step.hold - shorter))
                             continue
                         }
                         owed = min(owed + max(0, took - step.fade), cycleHold)
@@ -262,7 +336,7 @@ public final class LogoAnimator {
                         break playing
                     }
                 }
-                guard peak == nil || self?.morse?.loops == true else {
+                guard repeats || peak == nil || self?.morse?.loops == true else {
                     // Done. (Cancelled at the last moment: whoever cancelled has taken over.)
                     guard let self, !Task.isCancelled else { return }
                     if self.morse?.loops == false {

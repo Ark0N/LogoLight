@@ -19,6 +19,9 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     private var lidObserver: LidObserver?
     private let sleepBlocker = LidSleepBlocker()
     private static let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "LogoLight", category: "lid")
+    /// Every signal an AI agent's plugin sends (`LogoLight --signal`), to see that a plugin works:
+    /// `log stream --predicate 'subsystem == "app.logolight.LogoLight" AND category == "signal"'`.
+    private static let signalLog = Logger(subsystem: Bundle.main.bundleIdentifier ?? "LogoLight", category: "signal")
     private let launchAtLoginItem = NSMenuItem()
 
     private var status = LogoStatus.unsupported
@@ -135,6 +138,15 @@ final class StatusItemController: NSObject, NSMenuDelegate {
             controlServer = ControlLinkServer(appBundleID: bundleID) { [weak self] request in
                 self?.handleControl(request) ?? ControlLink.State(isOn: false, isAvailable: false)
             }
+            // What an AI agent is doing (`LogoLight --signal`), which doesn't need the menu to change:
+            // the live view reads the logo, and shows the blinking.
+            controlServer?.onSignal = { [weak self] data in
+                guard let self, let message = AgentSignal.Message(data: data) else { return }
+                Self.signalLog.info("\(message.description, privacy: .public)")
+                self.controller.signal(message.signal, from: message.source)
+            }
+            // A signal may start or end keeping the Mac awake with the lid closed.
+            controller.onAgentsKeepAwakeChanged = { [weak self] in self?.updateSleepBlocker() }
             // A control placed while the app wasn't running shows its last value until it's reloaded.
             updateControl(panelState)
         }
@@ -340,11 +352,13 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     }
 
     /// A request from the Control Center control, handled as the menu's switch would, and answered
-    /// as soon as the change has started.
+    /// as soon as the change has started. A signal has already been shown (`controlServer.onSignal`).
     private func handleControl(_ request: ControlLink.Request) -> ControlLink.State {
         switch request {
         case .state:
             refresh()
+        case .signal:
+            break
         case .turnOn, .turnOff:
             // Only a change: switching to what the switch already shows would fade the logo out and
             // back in, and restart an effect. (A control can ask for that when its value is stale.)
@@ -497,6 +511,8 @@ final class StatusItemController: NSObject, NSMenuDelegate {
 
     /// Returns the logo to normal before the app quits.
     func prepareToQuit() {
+        // A signal's keep-awake ending here (`restoreNormalLighting()`) mustn't take it anew.
+        controller.onAgentsKeepAwakeChanged = nil
         sleepBlocker.set(false)
         controller.restoreNormalLighting()
     }
@@ -586,9 +602,14 @@ final class StatusItemController: NSObject, NSMenuDelegate {
     /// goes dark with it. On battery it's left to sleep. Unplugged with the lid closed, lid sleep comes back
     /// on, and the Mac sleeps. Called on every menu update, which also turns lid sleep off again if
     /// something has turned it on meanwhile.
+    ///
+    /// Also while an AI agent's signals call for it (`LogoController.keepsAwakeForAgents`), so the logo
+    /// can blink when the agent is done or waiting, with the lid closed meanwhile: with the logo
+    /// switched off too, as it's switched on for the blinking.
     private func updateSleepBlocker() {
-        sleepBlocker.set(controller.lightsWithLidClosed && controller.canLightWithLidClosed
-            && status.setting == .on && Battery.powerState()?.isPluggedIn == true)
+        let forTheLid = controller.lightsWithLidClosed && status.setting == .on
+        sleepBlocker.set((forTheLid || controller.keepsAwakeForAgents) && controller.canLightWithLidClosed
+            && Battery.powerState()?.isPluggedIn == true)
     }
 
     /// The display or the Mac went to sleep.

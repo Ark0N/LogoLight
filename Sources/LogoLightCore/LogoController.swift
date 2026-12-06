@@ -7,6 +7,25 @@ public protocol MappingStore: AnyObject {
     var mapping: [[Double]]? { get set }
 }
 
+/// Remembers between runs what a signal's blinking did to the logo's switch, in case the app dies
+/// before undoing it (see `LogoController.signal(_:from:)`).
+@MainActor
+public protocol SignalLightStore: AnyObject {
+    /// Set while the logo is on only for a signal's blinking, though the user has it off.
+    var isSwitchedOnForSignal: Bool { get set }
+}
+
+/// The app's preferences.
+@MainActor
+public final class DefaultsSignalLightStore: SignalLightStore {
+    private static let key = "LogoSwitchedOnForSignal"
+    public init() {}
+    public var isSwitchedOnForSignal: Bool {
+        get { UserDefaults.standard.bool(forKey: Self.key) }
+        set { UserDefaults.standard.set(newValue, forKey: Self.key) }
+    }
+}
+
 /// The app's preferences.
 @MainActor
 public final class DefaultsMappingStore: MappingStore {
@@ -35,6 +54,7 @@ public final class LogoController {
     private let readBatteryCharge: @MainActor () -> Double?
     private let readPowerState: @MainActor () -> Battery.PowerState?
     private let mappingStore: MappingStore
+    private let signalLightStore: SignalLightStore
     /// Writes the display's brightness back as it is, so corebrightnessd takes a mapping at once
     /// (`DisplayBrightness.rewrite()`).
     private let rewriteDisplayBrightness: @MainActor () -> Bool
@@ -92,6 +112,7 @@ public final class LogoController {
         wait: @escaping LogoAnimator.Sleep = { try await Task.sleep(for: .seconds($0)) },
         soundSource: SoundLevelSource? = nil,
         mappingStore: MappingStore = DefaultsMappingStore(),
+        signalLightStore: SignalLightStore = DefaultsSignalLightStore(),
         rewriteDisplayBrightness: @escaping @MainActor () -> Bool = DisplayBrightness.rewrite
     ) {
         self.reader = reader
@@ -105,9 +126,10 @@ public final class LogoController {
         readPowerState = powerState
         self.wait = wait
         self.mappingStore = mappingStore
+        self.signalLightStore = signalLightStore
         self.rewriteDisplayBrightness = rewriteDisplayBrightness
         animator = emitter.map { emitter in
-            LogoAnimator(emitter: emitter, isDisplayAwake: { Self.canLight(reader: reader, emitter: emitter) },
+            LogoAnimator(emitter: emitter, isDisplayAwake: { Self.canDriveLogo(reader: reader, emitter: emitter) },
                          sleep: sleep, soundSource: soundSource)
         }
     }
@@ -137,6 +159,10 @@ public final class LogoController {
         set { emitter?.onRiseFromDark = newValue }
     }
 
+    /// How long the last rise from dark waited before the logo moved (see
+    /// `LightEmitter.lastWaitForRise`), for `tools/livecheck`.
+    public var lastWaitForRise: Double? { emitter?.lastWaitForRise }
+
     /// Whether the logo can be controlled without a password (and brightness and effects are available).
     public var canControlDirectly: Bool { emitter != nil }
 
@@ -144,7 +170,8 @@ public final class LogoController {
         var status = reader.read()
         guard status.isSupported else { return status }
         if let setting = emitter?.setting {
-            status.setting = setting
+            // A logo switched on only for a signal's blinking is off, as the user has it.
+            status.setting = signalLight?.switchedOn == true ? .off : setting
             status.source = .daemon
         } else if status.source != .led, let lastApplied {
             // When the LED can't tell us (screen off, lid closed), the NVRAM copy may be out of
@@ -164,6 +191,8 @@ public final class LogoController {
         guard status().isSupported else { throw LogoLightError.unsupportedMac }
         isSwitching = true
         defer { isSwitching = false }
+        // A signal's blinking gives way to the switch, as to anything else that takes the logo.
+        dismissAgentSignals()
 
         if let emitter {
             let outcome = try await setDirectly(target, emitter: emitter)
@@ -212,6 +241,9 @@ public final class LogoController {
     public func setEffect(_ effect: LogoEffect) {
         guard let animator else { return }
         let wasSendingMorse = animator.morse != nil
+        // What the user chose shows at once, not after a signal's blinking.
+        endBlinking()
+        endAgentSignal()
         animator.select(effect)
         animator.stopMorse() // the effect takes over from a Morse message
         guard !isSwitching else { return }
@@ -242,6 +274,8 @@ public final class LogoController {
     @discardableResult
     public func playMorse(_ text: String, loops: Bool) -> Bool {
         guard let animator, !isSwitching, isLitAndAwake else { return false }
+        endBlinking()
+        endAgentSignal() // the message has the logo
         return animator.startMorse(MorseMessage(text: text, loops: loops))
     }
 
@@ -255,6 +289,8 @@ public final class LogoController {
     public func stopMorse() {
         guard let animator, animator.morse != nil else { return }
         animator.stopMorse()
+        // A signal's blinking has the logo (a loop interrupted by it is still noted): it carries on.
+        if agentSignal != nil { return }
         if !isSwitching, isLitAndAwake { animator.resume() } else { animator.pause() }
     }
 
@@ -476,7 +512,7 @@ public final class LogoController {
     public var liveGlow: Double {
         guard let emitter else { return status().isLit == true ? 1 : 0 }
         if knownSetting == nil { knownSetting = emitter.setting }
-        guard knownSetting == .on, let level = emitter.fadeLevel else { return 0 }
+        guard knownSetting == .on || signalLight != nil, let level = emitter.fadeLevel else { return 0 }
         return min(max(level, 0), 1).squareRoot()
     }
 
@@ -484,6 +520,13 @@ public final class LogoController {
     public func displayDidSleep() {
         pendingWake?.cancel()
         pendingWake = nil
+        // A flash under way goes dark by corebrightnessd's own fade at the sleep. A logo resting
+        // just above dark between two flashes is a level held by a fade, which that leaves lit
+        // (docs/corebrightnessd.md, "Holding a level"), so it's pointed at dark first. Should that
+        // come too late, `scheduleSleepDarken()` below still has it.
+        if agentSignal != nil, !isLent { emitter?.blankSoon() }
+        // A signal's blinking is over, as a Morse message sent once is.
+        dismissAgentSignals()
         animator?.pause()
         switchFadeTask?.cancel()
         // Codeman, which has the logo, does the same for its own fades.
@@ -493,6 +536,31 @@ public final class LogoController {
         emitter?.setFadeDuration(0)
         // A fade just before the display slept may have told the keyboard it was still on.
         emitter?.displayDidChange(isAwake: false)
+        scheduleSleepDarken()
+    }
+
+    /// How long after a display went to sleep before the logo is checked for light it should have
+    /// lost: after corebrightnessd's own fading at a sleep (measured at about 0.8 s).
+    private static let sleepDarkenDelay = 1.2
+
+    /// The check of `scheduleSleepDarken()`, while it waits.
+    private var sleepDarkenTask: Task<Void, Never>?
+
+    /// A display that went to sleep with the logo held at a level by a fade leaves it lit:
+    /// corebrightnessd starts no new fade for a held level, and none for a write once its module is
+    /// asleep (measured with the built-in display asleep and the lid open: the logo stayed at its
+    /// brightness). A held level is also what Lit with Lid Closed is, when the lid closes with an
+    /// external display attached and the logo is meant to stay lit: so the logo is only looked at
+    /// once that's settled, a moment later, and only darkened if no display is awake and it's lit.
+    /// Not while a signal has the logo: a blinking ends with the logo dark anyway.
+    private func scheduleSleepDarken() {
+        sleepDarkenTask?.cancel()
+        sleepDarkenTask = Task { [weak self, sleep] in
+            do { try await sleep(Self.sleepDarkenDelay) } catch { return }
+            guard let self, !Task.isCancelled, self.signalLight == nil, let emitter = self.emitter,
+                  !self.isLent, !self.isDisplayAwake, (emitter.fadeLevel ?? 0) > 0.001 else { return }
+            emitter.darkenAfterSleep()
+        }
     }
 
     /// Handles a wake after `delay` seconds (using the injected sleep). Another call before then restarts the
@@ -502,6 +570,8 @@ public final class LogoController {
     /// itself first, so the wake is handled once, a moment later.
     public func scheduleWake(after delay: Double, then completion: @escaping @MainActor () -> Void) {
         pendingWake?.cancel()
+        sleepDarkenTask?.cancel()
+        sleepDarkenTask = nil
         pendingWake = Task { [weak self, sleep] in
             do { try await sleep(delay) } catch { return }
             guard let self, !Task.isCancelled else { return }
@@ -515,9 +585,12 @@ public final class LogoController {
     /// first told the lid is open (`lightsWithLidClosed`) or left dark, every time: corebrightnessd
     /// may have sent the lid state again while it slept, and leaves a held level lit by itself.
     public func displayDidWake() {
+        sleepDarkenTask?.cancel()
+        sleepDarkenTask = nil
         updateLidOverride()
         keepBrightnessUntied()
         guard isDisplayAwake else { return }
+        emitter?.keepsKeyboardLit = true
         emitter?.displayDidChange(isAwake: true)
         // The charge may have changed while the Mac slept, with no notification since. The resume
         // fades to it.
@@ -538,11 +611,290 @@ public final class LogoController {
     /// normal is dark, so a logo lit by `lightsWithLidClosed` goes dark. Its brightness is tied to the
     /// display's again (`untieBrightnessFromDisplay()`).
     public func restoreNormalLighting() {
+        sleepDarkenTask?.cancel()
+        sleepDarkenTask = nil
+        for entry in agentSessions.values { entry.task?.cancel() }
+        agentSessions = [:]
+        keepsAwakeForAgents = false
+        forgetAgentSignal()
         // Handing it back first releases a held level, so the lid state then darkens it. A logo lent
         // to Codeman is left to it: Codeman returns it to normal when it's done.
         if isLent { animator?.pause() } else { animator?.reset() }
         emitter?.endLidOverride()
         tieBrightnessToDisplay()
+    }
+
+    // MARK: - AI agents' signals
+
+    /// The agent signal blinking on the logo, if any (see `signal(_:from:)`).
+    public private(set) var agentSignal: AgentSignal?
+
+    /// Whether the Mac should be kept awake with the lid closed for agents' signals: from a session's
+    /// `working` (so the logo can blink when the agent is done or waiting, even if the lid was closed
+    /// meanwhile), until every session's blinking is over and `agentGrace` more, or an hour goes by
+    /// without another signal. The app does the keeping, on power, as for `lightsWithLidClosed`.
+    public private(set) var keepsAwakeForAgents = false {
+        didSet { if oldValue != keepsAwakeForAgents { onAgentsKeepAwakeChanged?() } }
+    }
+
+    /// Called when `keepsAwakeForAgents` changes, so the app updates the lid's keep-awake at once
+    /// rather than at its next refresh.
+    public var onAgentsKeepAwakeChanged: (@MainActor () -> Void)?
+
+    /// How long after a session's `working` the Mac stops being kept awake if nothing more comes from
+    /// it: a turn can have one step that runs for a long time, and this only catches an agent that
+    /// never said it was done or gone, e.g. because it was killed.
+    public static let agentWorkingHold = 3600.0
+
+    /// How long the Mac stays awake with the lid closed after a session's blinking is over.
+    public static let agentGrace = 60.0
+
+    /// What an agent's session said last, and whether that still has the logo blinking.
+    private struct AgentEntry {
+        var signal: AgentSignal
+        var blinking: Bool
+        var task: Task<Void, Never>?
+    }
+
+    /// Every agent session that something is still owed for: a blinking that hasn't run out, or the
+    /// keep-awake after it.
+    private var agentSessions: [AgentSignal.Source: AgentEntry] = [:]
+
+    /// Shows what an AI agent's session is doing on the logo (see `AgentSignal`). `waiting` and `done`
+    /// blink in place of the effect and of any Morse message, at full brightness: until that session
+    /// is `working` or `gone`, and for at most its `blinkLimit`. Then what was chosen comes back, as
+    /// after a wake, unless another session's signal still asks for the logo. `working` ends the
+    /// blinking of its own session only, and brings the effect or brightness back when nothing else
+    /// blinks.
+    ///
+    /// With the lid closed, the logo is lit for the blinking even without `lightsWithLidClosed`, and
+    /// goes dark again after it, as the keyboard stays dark throughout. So it is with the logo switched
+    /// off, and with every display asleep: the logo lights for the blinking only, and is dark again
+    /// after, as the user had it. The blinking starts a moment later then: the logo is made dark
+    /// first, though nothing shows, so that it doesn't light before the first flash. Nothing shows
+    /// while the logo is lent to Codeman or being switched: a signal that can't show then is
+    /// forgotten, not kept for later.
+    public func signal(_ kind: AgentSignal, from source: AgentSignal.Source = AgentSignal.Source()) {
+        switch kind {
+        // A session that said it's done is left to blink on (see `AgentSignal.gone`): its blinking
+        // must carry on, so nothing of it is touched.
+        case .gone:
+            guard agentSessions[source]?.signal != .done else { return }
+            agentSessions[source]?.task?.cancel()
+            agentSessions[source] = nil
+        case .working, .waiting, .done:
+            agentSessions[source]?.task?.cancel()
+            agentSessions[source] = AgentEntry(signal: kind, blinking: kind.blinkLimit > 0)
+            follow(source)
+        }
+        keepsAwakeForAgents = !agentSessions.isEmpty
+        refreshAgentSignal()
+    }
+
+    /// Follows a session until its last signal has run out: ends its blinking when the time comes, and
+    /// forgets the session once the Mac needn't be kept awake for it any longer.
+    private func follow(_ source: AgentSignal.Source) {
+        guard let signal = agentSessions[source]?.signal else { return }
+        let awakeFor = signal == .working ? Self.agentWorkingHold : Self.agentGrace
+        agentSessions[source]?.task = Task { [weak self, wait] in
+            if signal.blinkLimit > 0 {
+                do { try await wait(signal.blinkLimit) } catch { return }
+                guard let self, !Task.isCancelled else { return }
+                self.agentSessions[source]?.blinking = false
+                self.refreshAgentSignal()
+            }
+            do { try await wait(awakeFor) } catch { return }
+            guard let self, !Task.isCancelled else { return }
+            self.agentSessions[source] = nil
+            self.keepsAwakeForAgents = !self.agentSessions.isEmpty
+        }
+    }
+
+    /// Shows what the sessions ask for between them, if that's a change from what's blinking: one
+    /// waiting for you comes before one that's done, and when none asks, what was chosen is back.
+    private func refreshAgentSignal() {
+        let asked = agentSessions.values.filter(\.blinking).map(\.signal)
+        let wanted: AgentSignal? = asked.contains(.waiting) ? .waiting : asked.contains(.done) ? .done : nil
+        guard wanted != agentSignal else { return }
+        if let wanted { showAgentSignal(wanted) } else { endAgentSignal() }
+    }
+
+    /// Has the logo blink `kind` from now, for every session whose signal it is. A Morse message is
+    /// interrupted as by a sleep: a loop comes back afterwards, a message sent once is dropped.
+    ///
+    /// Whatever keeps the logo dark is taken out of the way for it, and put back after (`SignalLight`):
+    /// a logo switched off is switched on for the blinking, and off again when it's over; a sleeping
+    /// display, which has the logo's module darken the logo until it's told the display woke, has it
+    /// told so. That takes a moment (`readyAgentSignal()`): a signal that comes meanwhile changes
+    /// what blinks when the logo is ready, and one that ends the blinking ends it all.
+    private func showAgentSignal(_ kind: AgentSignal) {
+        guard animator != nil, let emitter, !isSwitching, !isLent else { return endBlinking(of: kind) }
+        agentSignal = kind
+        // The logo is still being made ready for what was asked before: that shows what's asked now.
+        guard signalLightTask == nil else { return }
+
+        // With the lid closed, the logo is dark unless it's told the lid is open, as for Lit with Lid
+        // Closed (`updateLidOverride()`, which goes by the signal being set). Where that's told already,
+        // nothing is written.
+        // What a blinking still owed took is kept: the logo is lit for it, and stays so.
+        var light = signalLight ?? SignalLight()
+        if !emitter.isLidOverridden {
+            light.overrodeLid = true
+            updateLidOverride()
+        }
+        if !light.isOff, status().setting == .off { light.isOff = true }
+        if areDisplaysAsleep, !light.wokeForIt {
+            // The keyboard should follow the sleeping display, not be woken with the logo.
+            emitter.keepsKeyboardLit = false
+            light.wokeForIt = true
+        }
+        guard light.isOff || light.wokeForIt else { return playAgentSignal(kind) }
+
+        // Dark to start with, whatever becomes able to light the logo: switched on, it lights at once
+        // at wherever its fade has got to, unseen while it was off; and the module, once told the
+        // display woke, follows the logical state again.
+        emitter.blankSoon()
+        if light.wokeForIt, !emitter.isWokenForDisplay { emitter.wakeForDisplay() }
+        signalLight = light
+        // Noted before the switch, so a run that dies from here on puts the logo out at its next start.
+        if light.isOff, !light.switchedOn { signalLightStore.isSwitchedOnForSignal = true }
+        signalLightTask = Task { [weak self] in await self?.readyAgentSignal() }
+    }
+
+    /// How often the logo is looked at while it goes dark for a blinking.
+    private static let agentDarkPoll = 0.01
+
+    /// Waits until the logo is dark for a blinking, then lets it light (switched on if it was off:
+    /// dark, nothing shows), and blinks what's asked for by then. If the blinking was ended meanwhile,
+    /// this was cancelled, and nothing more happens here.
+    private func readyAgentSignal() async {
+        guard let emitter else { return }
+        for _ in 0..<30 where (emitter.fadeLevel ?? 0) > 0.001 {
+            do { try await sleep(Self.agentDarkPoll) } catch { return }
+        }
+        guard !Task.isCancelled, var light = signalLight else { return }
+        if light.isOff, !light.switchedOn {
+            guard emitter.setSetting(.on), emitter.setting == .on else { return dropAgentSignal() }
+            light.switchedOn = true
+            signalLight = light
+        }
+        signalLightTask = nil
+        if let kind = agentSignal { playAgentSignal(kind) }
+    }
+
+    /// Blinks `kind` now, or gives up on it if the logo can't be driven.
+    private func playAgentSignal(_ kind: AgentSignal) {
+        guard canBlinkNow, let animator else { return dropAgentSignal() }
+        animator.pause()
+        animator.showSignal(kind)
+        animator.resume()
+    }
+
+    /// A signal that can't show now: no session is left blinking, and what was taken for showing it
+    /// is given back, the lid it may have overridden too.
+    private func dropAgentSignal() {
+        let overrodeLid = signalLight?.overrodeLid ?? false
+        agentSignal = nil
+        animator?.showSignal(nil)
+        endBlinking()
+        putBackSignalLight()
+        if overrodeLid, emitter?.isLidOverridden == true, !lightsWithLidClosed { darkenForClosedLid() }
+    }
+
+    /// What a blinking took for itself to make the logo light, to give back when it's over.
+    private struct SignalLight {
+        /// The user has the logo off: it's on only for the blinking, once `switchedOn`.
+        var isOff = false
+        var switchedOn = false
+        /// Every display was asleep: the logo's module was told the display woke.
+        var wokeForIt = false
+        /// A closed lid was told open for the blinking.
+        var overrodeLid = false
+    }
+
+    private var signalLight: SignalLight?
+
+    /// Making the logo ready for a blinking: going dark first (`readyAgentSignal()`).
+    private var signalLightTask: Task<Void, Never>?
+
+    /// Whether every display is asleep, as far as can be told. corebrightnessd has the logo's module
+    /// darken the logo then, and ignore relighting until it's told the display woke.
+    private var areDisplaysAsleep: Bool { reader.isDisplayAwake() == false && reader.isExternalDisplayAwake() == false }
+
+    /// Whether the logo can be driven now: a display is awake, or the module was woken for it while
+    /// every display sleeps; and the lid is open, or the logo has been told it is.
+    private var canBlinkNow: Bool {
+        guard !isLent, let emitter, Self.canDriveLogo(reader: reader, emitter: emitter) else { return false }
+        return emitter.isLidClosed != true || emitter.isLidOverridden == true
+    }
+
+    /// Gives back what a blinking took to make the logo light: a flash cut short goes dark at once, a
+    /// logo switched on for it is off again, the keyboard follows the display again, and the automatic
+    /// fade duration is back. While the display sleeps, the module is left told the display woke, with
+    /// the logo dark: at a real wake, all goes as it would have anyway.
+    private func putBackSignalLight() {
+        signalLightTask?.cancel()
+        signalLightTask = nil
+        guard let light = signalLight else { return }
+        signalLight = nil
+        guard let emitter else { return }
+        emitter.blankSoon()
+        if light.switchedOn {
+            if emitter.setSetting(.off), emitter.setting == .off {
+                signalLightStore.isSwitchedOnForSignal = false
+            } else if !isSwitching {
+                // Left on, though the user has it off: switched off by the usual way, with its fallback.
+                Task { [weak self] in
+                    _ = try? await self?.set(.off)
+                    if self?.emitter?.setting == .off { self?.signalLightStore.isSwitchedOnForSignal = false }
+                }
+            }
+        } else if light.isOff {
+            signalLightStore.isSwitchedOnForSignal = false
+        }
+        emitter.keepsKeyboardLit = true
+        emitter.restore(displayAwake: isDisplayAwake)
+        emitter.endDisplayWake()
+    }
+
+    /// Ends the blinking of every session whose last signal is `kind` (of all of them when `kind` is
+    /// `nil`), without forgetting the sessions: the Mac is still kept awake for them until their time
+    /// is up, and a new signal blinks again.
+    private func endBlinking(of kind: AgentSignal? = nil) {
+        for source in Array(agentSessions.keys) where kind == nil || agentSessions[source]?.signal == kind {
+            agentSessions[source]?.blinking = false
+        }
+    }
+
+    /// Ends the blinking, if any. With the lid closed and not lit otherwise, the logo goes dark again;
+    /// then the chosen effect or brightness comes back.
+    private func endAgentSignal() {
+        guard agentSignal != nil else { return }
+        agentSignal = nil
+        animator?.showSignal(nil)
+        putBackSignalLight()
+        if emitter?.isLidClosed == true, !lightsWithLidClosed { darkenForClosedLid() }
+        if isLitAndAwake { animator?.resume() } else { animator?.pause() }
+    }
+
+    /// Ends the blinking for good, without starting anything: something else has the logo now (a
+    /// sleep, Codeman, the switch, quitting), and no session's signal shows again until it says
+    /// something new. What's chosen comes back when that's done. Behind a closed lid the logo goes dark
+    /// again, as `endAgentSignal()` leaves it.
+    private func dismissAgentSignals() {
+        endBlinking()
+        forgetAgentSignal()
+    }
+
+    /// Hides the blinking without starting anything: something else has the logo, and what's chosen
+    /// comes back when that's over, as after a wake. Behind a closed lid the logo goes dark again, as
+    /// `endAgentSignal()` leaves it.
+    private func forgetAgentSignal() {
+        guard agentSignal != nil else { return }
+        agentSignal = nil
+        animator?.showSignal(nil)
+        putBackSignalLight()
+        if emitter?.isLidClosed == true, !lightsWithLidClosed { darkenForClosedLid() }
     }
 
     // MARK: - Lending the logo
@@ -559,6 +911,7 @@ public final class LogoController {
         isLent = true
         pendingWake?.cancel()
         pendingWake = nil
+        dismissAgentSignals()
         animator?.pause()
         switchFadeTask?.cancel()
     }
@@ -599,12 +952,12 @@ public final class LogoController {
         }
     }
 
-    /// With the lid closed, tells the logo the lid is open if `lightsWithLidClosed`, and otherwise
-    /// leaves it dark. Once the lid has really opened, there's nothing to end.
+    /// With the lid closed, tells the logo the lid is open if `lightsWithLidClosed` or a signal is
+    /// blinking, and otherwise leaves it dark. Once the lid has really opened, there's nothing to end.
     private func updateLidOverride() {
         guard let emitter else { return }
         switch emitter.isLidClosed {
-        case true?: if lightsWithLidClosed { emitter.overrideLid() } else { darkenForClosedLid() }
+        case true?: if lightsWithLidClosed || agentSignal != nil { emitter.overrideLid() } else { darkenForClosedLid() }
         case false?: emitter.lidDidOpen()
         case nil: break
         }
@@ -638,6 +991,11 @@ public final class LogoController {
     public func start(brightness: Double?, effect: LogoEffect, followsBattery: Bool = false,
                       lightsWithLidClosed: Bool = false, breathesWhileCharging: Bool = false) {
         guard let animator else { return }
+        // The run before died while a signal had the logo switched on, though the user has it off.
+        if signalLightStore.isSwitchedOnForSignal {
+            signalLightStore.isSwitchedOnForSignal = false
+            if emitter?.setting == .on { emitter?.setSetting(.off) }
+        }
         self.lightsWithLidClosed = lightsWithLidClosed
         updateLidOverride()
         untieBrightnessFromDisplay()
@@ -701,6 +1059,12 @@ public final class LogoController {
         if reader.isDisplayAwake() == true { return true }
         guard emitter?.isLidOverridden == true else { return false }
         return reader.isExternalDisplayAwake() == true || reader.hasExternalDisplay() == false
+    }
+
+    /// Whether the animator may drive the logo: as `canLight`, or while a signal's blinking has the
+    /// logo's module told the display woke (`LightEmitter.wakeForDisplay()`), with every display asleep.
+    private static func canDriveLogo(reader: LogoStatusReader, emitter: LightEmitter) -> Bool {
+        canLight(reader: reader, emitter: emitter) || emitter.isWokenForDisplay
     }
 
     private var isLitAndAwake: Bool { isDisplayAwake && status().setting == .on }

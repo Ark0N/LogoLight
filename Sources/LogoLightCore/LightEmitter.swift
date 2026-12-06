@@ -126,6 +126,12 @@ public final class LightEmitter {
         static let daemonLidState = "CBClamshellState"
         /// The display's nits mapped to the logo's, as `[display nits, logo nits]` pairs.
         static let brightnessMapping = "LEPWMBrightnessNitsMapping"
+        /// Tells the module how the display's power is: 1 WillWake, 2 DidWake, 3 WillSleep, 4 DidSleep.
+        /// At a DidSleep it darkens the logo, and ignores relighting until a DidWake, whatever
+        /// `DisplayLogicalState` says. corebrightnessd sends these itself when the display sleeps and
+        /// wakes; LogoLight writes 2, for a signal's blinking while the display sleeps
+        /// (`wakeForDisplay()`).
+        static let powerEvent = "DisplayPowerStateEvent"
     }
 
     enum Mode {
@@ -162,6 +168,16 @@ public final class LightEmitter {
     /// may be a hold that never gets there.
     private var lastDurationWasHold = false
 
+    /// Whether a Blank also tells the keyboard that the display is on, so it doesn't dim with the
+    /// logo. Off while a signal has the logo and the display sleeps: the keyboard should follow the
+    /// sleeping display then, not be woken with it.
+    public var keepsKeyboardLit = true
+
+    /// Whether the logo's module was told the display woke while every display sleeps
+    /// (`wakeForDisplay()`). From then the module follows `DisplayLogicalState` again, so the logo can
+    /// be driven although the display can't: true only while a signal's blinking has it so.
+    public private(set) var isWokenForDisplay = false
+
     /// `clock` gives the time in seconds, e.g. `LightEmitter.uptime`. Tests pass the fake's time,
     /// which moves as their sleeps do.
     public init(service: LightEmitterService, clock: @escaping @MainActor () -> Double) {
@@ -196,12 +212,71 @@ public final class LightEmitter {
     /// Ignored if the logo is already heading that way (or held after doing so).
     ///
     /// The keyboard backlight would darken too, so it's told straight away that the display is
-    /// still on, which it can do without its light visibly changing.
+    /// still on, which it can do without its light visibly changing. While a signal has the logo
+    /// with every display asleep (`keepsKeyboardLit` off), it's told that the display is off after
+    /// every write instead, so it stays dark with the display rather than lighting with each flash
+    /// (measured with the lid open: without this the keyboard lit at its usual duty).
     private func setLit(_ lit: Bool, keepingKeyboardLit keepKeyboard: Bool = true) {
         _ = service.setValue(NSNumber(value: lit ? LogicalState.unblank : LogicalState.blank),
                              forKey: Key.logicalState)
         isHeadingLit = lit
-        if !lit, keepKeyboard { setKeyboardLit(true) }
+        if keepsKeyboardLit {
+            if !lit, keepKeyboard { setKeyboardLit(true) }
+        } else {
+            setKeyboardLit(false)
+        }
+    }
+
+    /// Fades the logo to dark in a few frames, cutting short whatever it was doing. A signal's
+    /// blinking starts and ends with it (see `LogoController.signal(_:from:)`): off, the logo keeps
+    /// following every fade, unseen, and switched on it lights at once at wherever it has got to.
+    public func blankSoon() {
+        setFadeDuration(Self.quickFade)
+        setLit(false)
+    }
+
+    /// Darkens the logo after a display went to sleep with it still lit. A level held by a fade
+    /// stays lit then: at the sleep corebrightnessd starts no new fade while one is under way (the
+    /// hold heads for dark and never gets there), and once the logo's module is asleep it starts none
+    /// for a write either. Told the display woke (`wakeForDisplay()`), it follows writes again, but
+    /// only a state that *changes* starts a fade (measured with the built-in display asleep and the
+    /// lid open: the module told awake and the state it already had left the logo lit). So the logo
+    /// is pointed at dark first, which only sets the state while the module is asleep; then the
+    /// module is told awake; then a hold toward lit, which doesn't move it; then Blank, which is a
+    /// change again and darkens it in a few frames. Nothing is left that may light it again, the
+    /// display itself isn't touched, and the keyboard isn't lit with either state.
+    public func darkenAfterSleep() {
+        let keepsKeyboard = keepsKeyboardLit
+        keepsKeyboardLit = false
+        blankSoon()
+        wakeForDisplay()
+        turnRound(from: false)
+        blankSoon()
+        setFadeDuration(0)
+        endDisplayWake()
+        keepsKeyboardLit = keepsKeyboard
+    }
+
+    /// How long `blankSoon()` takes to darken the logo: two of corebrightnessd's 17.5 ms frames.
+    static let quickFade = 0.04
+
+    /// Tells the logo's module the display woke, while the display sleeps. From then on the logo
+    /// follows `DisplayLogicalState` again, so it can blink; the display itself isn't touched. What
+    /// happens next is the daemon's, as at a real wake: at the next one it lights the logo as it
+    /// would anyway. Nothing here tells the module the display slept again (see
+    /// docs/corebrightnessd.md, "The lid").
+    ///
+    /// Whether the logo was already told (`isWokenForDisplay`) is for the caller to check: it changes
+    /// nothing in the daemon, and each call marks the taking anew.
+    public func wakeForDisplay() {
+        isWokenForDisplay = true
+        _ = service.setValue(NSNumber(value: 2), forKey: Key.powerEvent)
+    }
+
+    /// Ends that: the module is left told the display woke, with the logo dark. Nothing may drive the
+    /// logo again until a real wake, as any change of `DisplayLogicalState` would light it.
+    public func endDisplayWake() {
+        isWokenForDisplay = false
     }
 
     /// Starts a fade the other way that's too slow to see. That stops the logo where it is, and
@@ -215,6 +290,7 @@ public final class LightEmitter {
     /// the logo itself, and the keyboard should follow the display again.
     public func displayDidChange(isAwake: Bool) {
         isHeadingLit = nil
+        isWokenForDisplay = false
         setKeyboardLit(isAwake)
     }
 
@@ -357,14 +433,74 @@ public final class LightEmitter {
         try await run(following: { level }, over: duration, sleep: sleep, waitingForRise: waitingForRise).time
     }
 
+    /// Where a flash ends when another follows it soon, with the display showing no frame: just
+    /// above dark, at most this. corebrightnessd holds a rise from *exactly* dark at its
+    /// display-ready gate until the display shows a frame, so with a sleeping display and the lid
+    /// open every flash of a group waited there for its whole 0.5 s (measured: 0.83 s between
+    /// flashes, 0.35 s planned). From anywhere above dark the rise starts at once (see
+    /// docs/corebrightnessd.md, "Switched off, and a sleeping display"). The LED gives 0.7–1.7%
+    /// duty there, against a flash's 17.5%.
+    static let parkLevel = 0.06
+
+    /// How long the fall to there takes. corebrightnessd moves the logo every 17.5 ms, the first
+    /// frame 17 ms after a fade starts. Over a quick fade (0.04 s) the way down is 0.21, then 0.02:
+    /// one frame to be stopped in. Over this one it's 0.74, 0.38, 0.22, 0.10, 0.05, 0.02, then dark
+    /// (as a 0.1 s one read 0.71, 0.36, 0.17, 0.066, 0.019 in the daemon's log): two frames under
+    /// `parkLevel`, so two to be stopped at, 17 ms apart.
+    static let parkFall = 0.12
+
+    /// How often the logo is read on the way down there. The frames come 17.5 ms apart and the fall
+    /// ends soon after the last of them: with the usual 10 ms polls (12 ms apart with the reading),
+    /// a hold was written 5 ms before a 0.1 s fall ended, and sometimes after it.
+    static let parkPoll = 0.005
+
+    /// How much longer that fall is visibly lit than a quick one: one frame more above a dim glow
+    /// (measured from the LED: flashes 0.161–0.182 s against 0.137–0.153 s with a quick fall). A
+    /// flash that ends there is lit for less time by this, and the dark after it lasts longer, so
+    /// the flash keeps its length and the flashes their distance.
+    static let parkExtraLight = 0.025
+
+    /// Fades the logo toward dark and holds it just above dark (`parkLevel`), for a rise that follows
+    /// soon: from there it doesn't wait at corebrightnessd's display-ready gate, as a rise from exactly
+    /// dark does with the display showing no frame. Returns how long that took, on the clock. If the
+    /// logo isn't stopped in time it ends dark, and the next rise waits at the gate as it would have
+    /// anyway.
+    public func parkJustAboveDark(sleep: LogoAnimator.Sleep) async throws -> Double {
+        let started = clock()
+        // A fade only starts when the state changes: already heading dark, or held after doing so,
+        // the logo is pointed at lit first, too slowly to move.
+        if isHeadingLit == nil || isHeadingLit == false { turnRound(from: false) }
+        setFadeDuration(Self.parkFall)
+        setLit(false)
+        // The fall is over in `parkFall`. Past twice that, the logo isn't being moved, and it's left
+        // to the fade. As with a cancelled fade, nothing more is written after a cancelled sleep.
+        let deadline = started + 2 * Self.parkFall
+        while let now = fadeLevel, now > Self.parkLevel, clock() < deadline {
+            try await sleep(Self.parkPoll)
+            try Task.checkCancellation()
+        }
+        // At dark a hold would be a rise from exactly dark: held at the gate, and for nothing.
+        guard let now = fadeLevel, now > 0, clock() < deadline else { return clock() - started }
+        hold()
+        return clock() - started
+    }
+
     /// Called as the logo starts to rise from dark. corebrightnessd holds such a rise back until the
     /// display shows a new frame (its display-ready gate), which with nothing changing on screen
-    /// took its full 0.5 s timeout. The app redraws something tiny here, so a frame comes at once.
+    /// took its full 0.5 s timeout. The app redraws something tiny here, so a frame comes at once
+    /// where its menu bar shows. Over a lock screen or a sleeping display it can't: a signal's
+    /// flashes then keep above dark between them instead (`parkJustAboveDark(sleep:)`).
     public var onRiseFromDark: (@MainActor () -> Void)?
 
     /// The longest corebrightnessd holds back a rise from dark: its display-ready gate gives up
     /// waiting for a frame after 0.5 s (see docs/corebrightnessd.md, "The lid").
     static let gateTimeout = 0.6
+
+    /// How long the last rise from dark waited before the logo moved, as `timedFade(…waitingForRise:)`
+    /// waited for it: 0.01–0.02 s when nothing held it (the logo starts rising 18–20 ms after it's
+    /// written, seen at the next poll), more when corebrightnessd's display-ready gate held it until
+    /// a frame was shown (measured: 0.04–0.17 s over a lock screen, 0.51 s with the display asleep).
+    public private(set) var lastWaitForRise: Double?
 
     /// Like `fade(to:over:sleep:)`, but reads the target again on every poll, e.g. while a slider
     /// is dragged. While it keeps moving the same way, the fade carries on and follows the latest
@@ -433,6 +569,8 @@ public final class LightEmitter {
                     try await sleep(Self.pollInterval)
                     try Task.checkCancellation()
                 }
+                // How long the rise was held back, for whoever waits for it.
+                lastWaitForRise = clock() - started
                 // It had been moving for about a frame when that was seen.
                 fadeTime = max(0, duration - Self.startLatency)
             }
