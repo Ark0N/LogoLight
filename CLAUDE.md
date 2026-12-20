@@ -20,7 +20,8 @@ make install   # copy to /Applications, (re)launch
   yielding, so a wait for something that never happens would spin forever), and output is
   line-buffered, so a log is complete up to where a run stopped. Warnings in the tests only show in
   a build that recompiles them (`touch Sources/LogoLightTests/*.swift` first).
-  Only the Control Center control (`Controls/`) needs Xcode 26+ (this MacBook has Xcode 27.2):
+  Only the Control Center control (`Controls/`) needs Xcode 26+ (this MacBook has Xcode 27.3, seen
+  2026-12-20; it had 27.2 when it built 1.4.0):
   `build-app.sh` builds it with `swiftc` and Xcode's `appintentsmetadataprocessor`, the way Xcode
   builds a widget extension, and leaves it out when that tool or the macOS 26 SDK is missing.
 - Swift 6 language mode with strict concurrency. Everything UI- and hardware-facing is
@@ -44,11 +45,14 @@ Mac mini) everything builds, the tests pass (the one live-hardware test skips), 
 runs but says the logo isn't available. (The Mac mini's Xcode is 26.6, whose swiftc doesn't know
 `-const-gather-protocols-list`; since 2026-11-22 `build-app.sh` then passes the frontend's
 `-const-gather-protocols-file`, so `make app` builds there too, and the control's App Intents
-metadata came out the same as in the 1.4.0 release but for the tool's version. It also has the
-Developer ID certificate but no `logolight` notarytool profile. So releases are made on the MacBook.) When the user
+metadata came out the same as in the 1.4.0 release but for the tool's version.) When the user
 turns on Remote Control in a Claude Code session on the MacBook (`/remote-control`, in this session
 too), `ListAgents` here lists it, and it runs livecheck and probes sent with `SendMessage` and sends
-the output back (first done 2026-11-20). So:
+the output back (first done 2026-11-20). The MacBook also answers `ssh mbp-lee` from the Mac mini
+while it's awake (the user's SSH config; first used 2026-12-20): enough to install a build and read
+`log show`, `pmset` and `ioreg`, but an SSH session can't use the MacBook's keychain.
+
+So:
 
 - Logic changes can be made and tested anywhere. The fakes in
   `Sources/LogoLightTests/ControllerTests.swift` (`SimulatedMac`, `FakeDaemon`, which logs every
@@ -87,6 +91,33 @@ the output back (first done 2026-11-20). So:
   `LOGOLIGHT_OPEN_MENU=1 .build/debug/LogoLight` opens the real menu. Quit LogoLight first, and
   don't use it while the user is working: it interrupts them, and the menu won't stay open.
 
+**A release can be built and signed on the Mac mini, but is notarized through the MacBook** (1.4.1
+was made this way, 2026-12-20):
+- Build with `DEVELOPER_DIR=/Library/Developer/CommandLineTools SIGN_IDENTITY="Developer ID
+  Application: …" scripts/build-app.sh`. The Mac mini's Command Line Tools are 27.2's (Swift 6.4.2
+  and the macOS 27.2 SDK, what the MacBook built 1.4.0 with), where its Xcode 26.6 has Swift 6.3
+  and the 26.5 SDK. `build-app.sh` then takes actool, appintentsmetadataprocessor and xcodebuild's
+  version from Xcode 26.6, and it refuses a Developer ID build with an SDK older than the macOS
+  it's made on. 1.4.0's source built this way matched the release: the control's binary byte for
+  byte, the app's functions in name, order and size (the toolchain's rpath differs), and the App
+  Intents metadata and the icon catalog but for the tools' versions.
+- The Developer ID identity is in the Mac mini's System keychain, which a Codeman session can use.
+  It's another certificate than the MacBook's, of the same team, so the app's designated
+  requirement is the same as 1.4.0's (checked). The login keychain can't be used there ("User
+  interaction is not allowed"), so a notarytool profile can be neither read nor stored.
+- The `logolight` notarytool profile is in the MacBook's login keychain, which an SSH session can't
+  use either (`keychainLocked`). So: zip the signed app (`ditto -c -k --keepParent
+  build/LogoLight.app dist/LogoLight-X-upload.zip`), copy it to the MacBook, and have the user run
+  `xcrun notarytool submit LogoLight-X-upload.zip --keychain-profile logolight --wait` in the
+  MacBook's Terminal (or its Claude Code session). Once it says Accepted, staple on the Mac mini
+  (`xcrun stapler staple build/LogoLight.app`, which needs no login), check with `spctl --assess
+  --type execute --verbose=2` ("Notarized Developer ID") and zip with `ditto -c -k --keepParent`
+  into `dist/LogoLight-X.zip`, as `scripts/notarize.sh` does after its own submit.
+- The notary login itself (the Apple ID and an app-specific password) isn't on the Mac mini. An
+  app-specific password kept there for another project was tried with the user's leave and
+  refused, since the Apple ID isn't there; asked for the Apple ID, the user pointed to the MacBook
+  instead ("the macbook is running now").
+
 ## Rules learned the hard way
 
 - **Never let a failed build reach the hardware.** Chain build-and-run with `&&`, not `;`, and
@@ -116,7 +147,7 @@ the output back (first done 2026-11-20). So:
   Releases are tagged (`v1.0.0` is commit 76c389a, build 105; `v1.1.0` is 8b7d3b4, build 134; `v1.1.1` is e41948d, build 138) and published as GitHub Releases
   with the notarized zip (`gh release create vX.Y.Z dist/LogoLight-X.Y.Z.zip`). `v1.2.0` is e6960d1,
   build 144; `v1.3.0` is 5c25500, build 163;
-  `v1.3.1` is e859ecd, build 169; `v1.4.0` is ffb87f5, build 195.
+  `v1.3.1` is e859ecd, build 169; `v1.4.0` is ffb87f5, build 195; `v1.4.1` is 0061aa1, build 215.
 - Commit messages: a short imperative subject, then a body that explains *why*. Use the same
   author as the existing commits (`git log -1 --format='%an <%ae>'`), set repo-locally with
   `git config user.name` and `git config user.email` if the new machine differs.
@@ -213,8 +244,10 @@ the output back (first done 2026-11-20). So:
   behind `origin/main`, a missing `site/public/LogoLight.zip` (it isn't in git, so a Mac that didn't
   make the release has none, and the download would be a 404), a zip that isn't the version the
   page's JSON-LD names, and one that isn't notarized. `make deploy CHECK=1` only checks. The Mac
-  mini has 1.4.0's zip there (the GitHub release's, the same file as the site's). Wrangler is logged
-  in with the user's Cloudflare account on the MacBook and, since 2026-11-11, on the Mac mini; the Worker
+  mini has 1.4.1's zip there (the one it made). Wrangler was logged
+  in with the user's Cloudflare account on the MacBook and, since 2026-11-11, on the Mac mini, where
+  the login had expired by 2026-12-20 ("could not be refreshed"; the MacBook's wasn't tried, since
+  it has no Node but Codeman's own); the Worker
   "logolight" serves logolight.app and www. The user's browser may be on another device, where
   the usual `wrangler login` can't reach its localhost callback and times out after 2 minutes:
   run `npx wrangler login --device` in the background and give the user the link and code it
@@ -509,7 +542,9 @@ was switched off or the app quit (not reported, not tried). The app logs "lid sl
 while keeping awake" when the kernel says so at a lid event. PR #12 (branch `lid-sleep-kept-off`),
 301 tests, merged 2026-11-25 (4a5a26f) at the user's word ("merge the PR and make a new release"),
 with its checks still open.
-**Not checked on the MacBook** (its session was offline on 2026-11-24 and 25): on the Mac mini, which has
+**Not checked on the MacBook with a real lid** (its session was offline on 2026-11-24 and 25; on
+2026-12-20 it was on battery, with the option off, and reached only over SSH, so the user was told
+the first check below instead): on the Mac mini, which has
 no lid, the real assertions, kernel call and guard were run once from a scratch program. To check:
 install the build, sleep the Mac from the Apple menu, wake it, wait 10 s, then close the lid on
 power with no display (the logo should stay lit, where 1.4.0 goes dark); and with an external
@@ -519,19 +554,24 @@ first thing, as the app's `main.swift` does: the guard is the same executable, a
 that didn't started itself over and over. Not looked at: plugged in while asleep behind a closed
 lid, the app starts holding in a dark wake, where the Mac would then stay, logo dark (read from the
 code).
-**1.4.1, the release with this fix, isn't out** (2026-11-25): nothing could make the notarized build.
-The MacBook's session was offline (the user was travelling with the MacBook), and on the Mac mini
-the login keychain can't be used from a Codeman session ("User interaction is not allowed"), so
-neither the Developer ID nor a notarytool profile. The version bump waits on the branch
-`release-1.4.1`, one commit on `main` ("Make it 1.4.1": the README's download links, `build-app.sh`,
-the site's JSON-LD, `llms.txt`, the sitemap). It's kept off `main` until the zip exists: the README
-links `releases/latest/download/LogoLight-1.4.1.zip`, a 404 while the latest release is 1.4.0. To
-finish, on the MacBook: check out that branch on top of `main`, set its two dates (2026-11-25) to
-the day, do the two checks above, `make dist`, then go on as "For a new version" says, fast-forward
-`main` to the commit that was built. The notes are written, in a draft release on GitHub (`v1.4.1`,
-unpublished, so there's no tag yet; `gh release view v1.4.1`): upload the zip to it (`gh release
-upload v1.4.1 dist/LogoLight-1.4.1.zip`) and publish it with `gh release edit v1.4.1 --draft=false
---target main`, which makes the tag.
+**1.4.1 shipped 2026-12-20**: build 215 (commit 0061aa1, tag `v1.4.1`), after the reporter asked
+on #11 "When do you finally plan to release the update?" (the user: "take care of that and make the
+new release"). It waited from 2026-11-25 for a Mac that could notarize it: the MacBook was away, and
+the Mac mini can sign but not notarize. It was built and signed on the Mac mini and notarized
+through the MacBook, the user running the one `notarytool` command there (see "Which Mac"):
+Accepted, and "Notarized Developer ID" to `spctl` on both Macs. Out the same hour: the GitHub
+Release (the notes that waited in the draft), the Homebrew tap (its workflow's install test passed)
+and a reply on #11. Before publishing, the notarized build was put on the MacBook over SSH in place
+of the Homebrew-installed 1.4.0 (brew there still records 1.4.0) and started: no crash and no error
+logged, the settings kept, the control registered as 1.4.1, and, on battery with the option off, no
+assertions held and no guard running, as it should be. **The lid fix itself has still not been
+tried with a real lid**: both checks above are open, and the user knows.
+**The website still serves 1.4.0** (its page and its zip): wrangler's login on the Mac mini had
+expired, and a device login offered to the user ran out unapproved. To finish: `npx wrangler login
+--device` in the background (give the user the link and code), `make deploy` (the Mac mini's
+checkout has 1.4.1's zip in `site/public/`), then the IndexNow ping. Also left behind, the MacBook
+having gone offline first: `~/LogoLight-1.4.1-notarize` on the MacBook (the zips, an unzipped 1.4.1
+and the 1.4.0 app that was replaced), to be removed.
 
 **Morse code** (PR #1 from johnseth97, 2026-11-07, built on a Mac without the logo; merged
 2026-11-08): `MorseCode` (LogoLightCore) turns a message into
