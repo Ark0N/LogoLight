@@ -9,6 +9,9 @@
 #   BUILD_NUMBER     build number      (default: number of git commits)
 #   BUNDLE_ID        bundle identifier (default: app.logolight.LogoLight)
 #   SIGN_IDENTITY    codesign identity (default: "-", ad-hoc)
+#   DEVELOPER_DIR    where the compiler and the SDK come from (default: what xcode-select names).
+#                    On a Mac whose Xcode is older than its macOS, the Command Line Tools have the
+#                    newer ones: DEVELOPER_DIR=/Library/Developer/CommandLineTools
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -17,6 +20,12 @@ VERSION="${VERSION:-1.4.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-$(git rev-list --count HEAD 2>/dev/null || echo 1)}"
 BUNDLE_ID="${BUNDLE_ID:-app.logolight.LogoLight}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+
+# actool, appintentsmetadataprocessor and xcodebuild are Xcode's alone. With DEVELOPER_DIR on the
+# Command Line Tools, for their compiler and SDK, these three come from the Xcode xcode-select names.
+XCODE_DIR="$(xcode-select -p)"
+xcrun --find actool > /dev/null 2>&1 || XCODE_DIR="$(env -u DEVELOPER_DIR xcode-select -p)"
+xcode_tool() { DEVELOPER_DIR="$XCODE_DIR" xcrun "$@"; }
 
 # The app is put together in build/staging and moved to build/ only once it's whole and signed, and the
 # last build is removed first. So a build that fails leaves no app there, rather than a half-made one
@@ -41,6 +50,15 @@ echo "==> Building release binary"
 # it (Xcode-built apps, which record the real SDK, are fine). So tell the linker the real SDK.
 # The 14.0 must match `platforms` in Package.swift and LSMinimumSystemVersion in Resources/Info.plist.
 SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
+# A release is built with the SDK of the macOS it's made on (1.4.0 with 27.2): macOS can treat an app
+# built with an older SDK as an older app. The Mac mini's Xcode 26.6 would build one with 26.5.
+OS_VERSION="$(sw_vers -productVersion)"
+if [ "$SIGN_IDENTITY" != "-" ] && [ "${SDK_VERSION%%.*}" -lt "${OS_VERSION%%.*}" ] && [ "${ALLOW_OLD_SDK:-0}" != 1 ]; then
+    echo "error: a release would be built with the macOS $SDK_VERSION SDK, which is older than this macOS ($OS_VERSION)." >&2
+    echo "       If the Command Line Tools have a newer one, build with them:" >&2
+    echo "       DEVELOPER_DIR=/Library/Developer/CommandLineTools (or set ALLOW_OLD_SDK=1)" >&2
+    exit 1
+fi
 swift build -c release --product LogoLight \
     -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VERSION"
 BIN="$(swift build -c release --product LogoLight --show-bin-path)/LogoLight"
@@ -53,7 +71,7 @@ fill Resources/Info.plist "$APP/Contents/Info.plist"
 # Drawn by scripts/make-icon.swift. With Xcode's actool, it also goes in an asset catalog
 # (CFBundleIconName), which newer parts of macOS, like Control Center's gallery, look for.
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-if ACTOOL="$(xcrun --find actool 2>/dev/null)"; then
+if xcode_tool --find actool > /dev/null 2>&1; then
     ASSETS="build/assets/Assets.xcassets"
     rm -rf build/assets
     mkdir -p "$ASSETS/AppIcon.appiconset"
@@ -73,7 +91,7 @@ if ACTOOL="$(xcrun --find actool 2>/dev/null)"; then
         printf '\n], "info": { "version": 1, "author": "xcode" } }\n'
     } > "$ASSETS/AppIcon.appiconset/Contents.json"
     printf '{ "info": { "version": 1, "author": "xcode" } }\n' > "$ASSETS/Contents.json"
-    "$ACTOOL" --compile "$APP/Contents/Resources" --platform macosx --minimum-deployment-target 14.0 \
+    xcode_tool actool --compile "$APP/Contents/Resources" --platform macosx --minimum-deployment-target 14.0 \
         --app-icon AppIcon --output-partial-info-plist build/assets/partial.plist \
         --output-format human-readable-text --errors "$ASSETS" > build/assets/actool.log 2>&1 \
         || { cat build/assets/actool.log >&2; exit 1; }
@@ -84,7 +102,7 @@ fi
 # The system needs its App Intents metadata, which Xcode's appintentsmetadataprocessor extracts from
 # the constant values swiftc writes (the protocol list in Controls/const_extract_protocols.json is
 # the one Xcode passes). It's an Apple-silicon-only app (the logo is on Apple silicon MacBooks), so arm64.
-PROCESSOR="$(xcrun --find appintentsmetadataprocessor 2>/dev/null || true)"
+PROCESSOR="$(xcode_tool --find appintentsmetadataprocessor 2>/dev/null || true)"
 SDK_MAJOR="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null | cut -d. -f1)"
 if [ -n "$PROCESSOR" ] && [ "${SDK_MAJOR:-0}" -ge 26 ]; then
     echo "==> Building the Control Center control"
@@ -115,8 +133,8 @@ if [ -n "$PROCESSOR" ] && [ "${SDK_MAJOR:-0}" -ge 26 ]; then
     printf '%s\n' $SOURCES > "$OBJ/sources.txt"
     echo "$OBJ/LogoLightControls.swiftconstvalues" > "$OBJ/constvalues.txt"
     : > "$OBJ/none.txt"
-    "$PROCESSOR" --toolchain-dir "$TOOLCHAIN" --module-name LogoLightControls --sdk-root "$SDK" \
-        --xcode-version "$(xcodebuild -version | awk '/Build version/ { print $3 }')" \
+    DEVELOPER_DIR="$XCODE_DIR" "$PROCESSOR" --toolchain-dir "$TOOLCHAIN" --module-name LogoLightControls --sdk-root "$SDK" \
+        --xcode-version "$(xcode_tool xcodebuild -version | awk '/Build version/ { print $3 }')" \
         --platform-family macOS --deployment-target 26.0 --target-triple "$TARGET" \
         --bundle-identifier "$BUNDLE_ID.Controls" --output "$APPEX/Contents/Resources" \
         --binary-file "$APPEX/Contents/MacOS/LogoLightControls" --source-file-list "$OBJ/sources.txt" \
