@@ -38,6 +38,7 @@ is ignored, so a held level isn't released by a lone `DisplayLogicalState=2`.
 | --- | --- |
 | `lectl KEY=VALUE[@SECONDS]…` | Sets each key in turn and prints the fade factor, nits and the PWM duty every 0.1 s. Values with a `.` are sent as doubles. The workhorse. |
 | `lidawake [log]` | Keeps the Mac awake with the lid closed and no external display, and tries each way of relighting the logo there. Asks aloud for the lid to be closed. |
+| `plugwake [log]` | Waits for the lid to be closed on battery and the charger to be connected, where the Mac only wakes into a dark wake, holds it as LogoLight does, and tries each way of lighting the logo there (a declared user activity for a full wake, the lid override, `DisplayPowerStateEvent`), with the Mac's wake state on every line. `--dry` prints the readings and changes nothing. Asks aloud for each step. See "Lid sleep" in the notes. |
 | `setmode N` | Sets `LEBacklightMode` and watches the LED for 1.5 s. |
 | `sidefx` | Blanks, unblanks, then sets mode 1 and 2, printing the screen state each time. It was used to check that `DisplayLogicalState` doesn't touch the screen. |
 | `fadecurve` | Measures a 2 s fade's curve, a fade from the midpoint, and holding a level (see "Holding a level" in the notes). |
