@@ -247,7 +247,7 @@ was made this way, 2026-12-20):
   mini has 1.4.1's zip there (the one it made). Wrangler was logged
   in with the user's Cloudflare account on the MacBook and, since 2026-11-11, on the Mac mini, where
   the login had expired by 2026-12-20 ("could not be refreshed"; the MacBook's wasn't tried, since
-  it has no Node but Codeman's own); the Worker
+  it has no Node but Codeman's own) and was renewed that day with a device login; the Worker
   "logolight" serves logolight.app and www. The user's browser may be on another device, where
   the usual `wrangler login` can't reach its localhost callback and times out after 2 minutes:
   run `npx wrangler login --device` in the background and give the user the link and code it
@@ -566,12 +566,10 @@ of the Homebrew-installed 1.4.0 (brew there still records 1.4.0) and started: no
 logged, the settings kept, the control registered as 1.4.1, and, on battery with the option off, no
 assertions held and no guard running, as it should be. **The lid fix itself has still not been
 tried with a real lid**: both checks above are open, and the user knows.
-**The website still serves 1.4.0** (its page and its zip): wrangler's login on the Mac mini had
-expired, and a device login offered to the user ran out unapproved. To finish: `npx wrangler login
---device` in the background (give the user the link and code), `make deploy` (the Mac mini's
-checkout has 1.4.1's zip in `site/public/`), then the IndexNow ping. Also left behind, the MacBook
-having gone offline first: `~/LogoLight-1.4.1-notarize` on the MacBook (the zips, an unzipped 1.4.1
-and the 1.4.0 app that was replaced), to be removed.
+**The website has 1.4.1 since 2026-12-22** (`make deploy` from the Mac mini; the page, `llms.txt` and
+the zip, whose sha256 is the release's, checked on the live site within seconds; IndexNow told).
+It served 1.4.0 for the two days between: wrangler's login on the Mac mini had expired, a first
+device login ran out unapproved, and the session stopped right after the user approved a second.
 
 **Morse code** (PR #1 from johnseth97, 2026-11-07, built on a Mac without the logo; merged
 2026-11-08): `MorseCode` (LogoLightCore) turns a message into
