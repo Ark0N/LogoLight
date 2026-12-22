@@ -484,6 +484,21 @@ To watch powerd at it:
 `/usr/bin/log stream --info --predicate 'process == "powerd" AND eventMessage CONTAINS[c] "clamshell"'`
 ("EvaluateClamshell. Disable : 0" is lid sleep turned back on).
 
+**A charger connected while the Mac sleeps wakes it only into a dark wake.** From the MacBook's
+`pmset -g log` (Mac17,13, macOS 27.2.1, read on 2026-12-22): "DarkWake from Deep Idle [CDNP] : due
+to smc.sysState.Wake(0x70070000) USB-C_plug SMC.OutboxNotEmpty ... Using AC", with powerd holding
+`com.apple.powermanagement.acwakelinger`; one that was unplugged again after a second was back
+asleep 7 s later. In a dark wake the logo's module has the display asleep, which gives it a target
+of 0 whatever the lid override says ("The lid" above: with `PreventSystemSleep` alone the Mac was
+in a dark wake and the logo stayed dark). So a LogoLight that starts keeping the Mac awake at the
+plug-in holds it in the dark wake with the logo dark, which is what issue #11's reporter saw with
+1.4.1 (the logo lit "for a fraction of a second", then stayed dark). What lights it from there
+hasn't been measured: `tools/probes/plugwake` tries a declared user activity
+(`IOPMAssertionDeclareUserActivity`, for a full wake) and a client's `DisplayPowerStateEvent = 2`.
+It prints the Mac's wake state with each reading: `IOPMConnectionGetSystemCapabilities()` (IOKit,
+private) gives 0x1f in a full wake, where 0x02 is video, and the root domain has `IOPMUserIsActive`
+and `Wake Type`.
+
 ## Reading the LED without corebrightnessd
 
 - I/O Registry `bklb-backlight@0` has `enabled`, `high-period` and `low-period`. The duty cycle

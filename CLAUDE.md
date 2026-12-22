@@ -551,9 +551,9 @@ power with no display (the logo should stay lit, where 1.4.0 goes dark); and wit
 display and the lid closed, switch the logo off and on and quit LogoLight (the Mac should stay
 awake). An executable that uses `SystemLidSleep` has to hand `--lid-guard` to `LidSleep.runGuard`
 first thing, as the app's `main.swift` does: the guard is the same executable, and a scratch program
-that didn't started itself over and over. Not looked at: plugged in while asleep behind a closed
+that didn't started itself over and over. Not looked at then: plugged in while asleep behind a closed
 lid, the app starts holding in a dark wake, where the Mac would then stay, logo dark (read from the
-code).
+code). The reporter then found exactly that with 1.4.1 (below).
 **1.4.1 shipped 2026-12-20**: build 215 (commit 0061aa1, tag `v1.4.1`), after the reporter asked
 on #11 "When do you finally plan to release the update?" (the user: "take care of that and make the
 new release"). It waited from 2026-11-25 for a Mac that could notarize it: the MacBook was away, and
@@ -570,6 +570,33 @@ tried with a real lid**: both checks above are open, and the user knows.
 the zip, whose sha256 is the release's, checked on the live site within seconds; IndexNow told).
 It served 1.4.0 for the two days between: wrangler's login on the Mac mini had expired, a first
 device login ran out unapproved, and the session stopped right after the user approved a second.
+
+**A charger connected behind the closed lid leaves the logo dark** (#11 again, momorious on 1.4.1,
+2026-12-20: "When the lid is closed and I connect the charger then the logo just briefly lights up
+for a fraction of a second and then goes and stays dark and does not breathe. It only breaths when
+I connect the charger with the lid open when I then close the lid."). So the lid closing on power
+works for them now, which is all that's known of 1.4.1's fix on a real lid. The issue is open
+again, with a reply (2026-12-22) that this is a second case and is being looked into; nothing is
+promised there.
+- Known: on the MacBook a plug-in during sleep gives a dark wake (docs/corebrightnessd.md, the end
+  of "Lid sleep"), and by the code the app starts holding in it (`updateSleepBlocker()`, on the
+  power source change), so the Mac stays in the dark wake, where the logo's module keeps it dark.
+- Not known: what lights it. The likeliest is a full wake, by `IOPMAssertionDeclareUserActivity`
+  when the app starts holding behind a closed lid with no display; the app's wake handling should
+  then do the rest, if `didWakeNotification` comes for a dark wake made full (if not, call
+  `scheduleWake()` then). The other candidate is a client's `DisplayPowerStateEvent = 2` in the dark
+  wake, a key LogoLight has never written.
+- `tools/probes/plugwake` tries both in one closing of the lid, and logs the Mac's wake state and
+  the LEDs. It's built and on the MacBook, with a wrapper that quits LogoLight for it and starts it
+  again: `~/logolight-plugwake` (`plugwake`, `run.sh`; `./plugwake --dry` over SSH read the logo
+  there). **It hasn't been run**: asked on 2026-12-22 to do the lid steps, the user chose "Later",
+  with no fix attempted blind. To run it: `sh ~/logolight-plugwake/run.sh` in the MacBook's
+  Terminal, or from the Mac mini `ssh mbp-lee 'cd ~/logolight-plugwake && nohup sh run.sh >
+  /dev/null 2>&1 &'`; then, at the MacBook: unplug the charger, close the lid, wait 30 s, plug the
+  charger in, keep the lid closed until it says "Done" (about a minute; 90 s if nothing is heard),
+  open the lid. Read `~/logolight-plugwake/plugwake.log` and the end of `pmset -g log`.
+  Codeman's desktop app mustn't be running for it: its `keepAwake` there is `lid: true` with
+  `acOnly: false`, so the Mac wouldn't sleep at the closed lid.
 
 **Morse code** (PR #1 from johnseth97, 2026-11-07, built on a Mac without the logo; merged
 2026-11-08): `MorseCode` (LogoLightCore) turns a message into
